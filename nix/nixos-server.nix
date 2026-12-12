@@ -9,11 +9,9 @@ defaultPackage:
 let
   cfg = config.services.engram;
 
-  listenPort =
-    let
-      parts = lib.splitString ":" cfg.listenAddress;
-    in
-    lib.toInt (lib.last parts);
+  listenPort = lib.toInt (lib.last (lib.splitString ":" cfg.listenAddress));
+
+  isSecretPath = p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p);
 
   execArgs =
     [
@@ -60,28 +58,28 @@ in
     };
 
     tokensFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Path to a token rules file loaded through systemd LoadCredential.";
+      description = "Path outside /nix/store to a token rules file loaded through systemd LoadCredential.";
     };
 
     environmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Optional systemd EnvironmentFile for secret variables such as ENGRAM_TOKENS.";
+      description = "Optional systemd EnvironmentFile outside /nix/store for secret variables.";
     };
 
     tls = {
       certFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional TLS certificate PEM file for direct HTTPS without an edge proxy.";
+        description = "Optional TLS certificate PEM path for direct HTTPS without an edge proxy.";
       };
 
       keyFile = lib.mkOption {
-        type = lib.types.nullOr lib.types.path;
+        type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional TLS private key PEM file for direct HTTPS without an edge proxy.";
+        description = "Optional TLS private key PEM path for direct HTTPS without an edge proxy.";
       };
     };
 
@@ -111,8 +109,20 @@ in
         message = "services.engram requires tokensFile or environmentFile.";
       }
       {
+        assertion = cfg.tokensFile == null || isSecretPath cfg.tokensFile;
+        message = "services.engram.tokensFile must be an absolute path outside /nix/store.";
+      }
+      {
+        assertion = cfg.environmentFile == null || isSecretPath cfg.environmentFile;
+        message = "services.engram.environmentFile must be an absolute path outside /nix/store.";
+      }
+      {
         assertion = (cfg.tls.certFile == null) == (cfg.tls.keyFile == null);
         message = "services.engram.tls requires both certFile and keyFile.";
+      }
+      {
+        assertion = cfg.tls.keyFile == null || isSecretPath cfg.tls.keyFile;
+        message = "services.engram.tls.keyFile must be an absolute path outside /nix/store.";
       }
     ];
 

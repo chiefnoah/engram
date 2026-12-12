@@ -41,6 +41,9 @@
             "-X main.version=0.1.0"
           ];
         };
+
+      clientPkg = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.engram;
+      serverPkg = pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.engramd;
     in
     {
       packages = forAllSystems (pkgs: {
@@ -72,17 +75,117 @@
         };
       });
 
-      checks = forAllSystems (pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        engram = self.packages.${pkgs.stdenv.hostPlatform.system}.engram;
-        engramd = self.packages.${pkgs.stdenv.hostPlatform.system}.engramd;
-      });
-
       nixosModules = {
-        engram = import ./nix/module.nix (
-          pkgs: self.packages.${pkgs.stdenv.hostPlatform.system}.engramd
-        );
-        default = self.nixosModules.engram;
+        server = import ./nix/nixos-server.nix serverPkg;
+        client = import ./nix/nixos-client.nix clientPkg;
+        default = {
+          imports = [
+            self.nixosModules.server
+            self.nixosModules.client
+          ];
+        };
       };
+
+      homeManagerModules = {
+        client = import ./nix/home-client.nix clientPkg;
+        default = self.homeManagerModules.client;
+      };
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          lib = nixpkgs.lib;
+
+          hmEval = lib.evalModules {
+            specialArgs = { inherit pkgs; };
+            modules = [
+              (
+                { lib, ... }:
+                {
+                  options.home.packages = lib.mkOption {
+                    type = lib.types.listOf lib.types.package;
+                    default = [ ];
+                  };
+                  options.assertions = lib.mkOption {
+                    type = lib.types.listOf lib.types.attrs;
+                    default = [ ];
+                  };
+                }
+              )
+              self.homeManagerModules.default
+              {
+                programs.engram = {
+                  enable = true;
+                  url = "https://engram.example.com";
+                  namespace = "/personal/main";
+                  tokenFile = "/run/secrets/engram-token";
+                };
+              }
+            ];
+          };
+
+          hmCheck =
+            let
+              failed = builtins.filter (a: !a.assertion) hmEval.config.assertions;
+              wrapped = hmEval.config.programs.engram.finalPackage;
+            in
+            assert failed == [ ];
+            pkgs.runCommand "check-engram-home-manager" { } ''
+              PATH="${wrapped}/bin:$PATH" engram --help | grep -q "^  engram init"
+              err1=$(PATH="${wrapped}/bin:$PATH" engram wake 2>&1 || true)
+              echo "$err1" | grep -q "/run/secrets/engram-token"
+              err2=$(ENGRAM_TOKEN_FILE=/tmp/override-tok PATH="${wrapped}/bin:$PATH" engram wake 2>&1 || true)
+              echo "$err2" | grep -q "/tmp/override-tok"
+              touch "$out"
+            '';
+
+          nixosChecks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            nixos-modules =
+              let
+                sys = lib.nixosSystem {
+                  system = pkgs.stdenv.hostPlatform.system;
+                  modules = [
+                    self.nixosModules.default
+                    {
+                      system.stateVersion = "25.05";
+                      fileSystems."/" = {
+                        device = "nodev";
+                        fsType = "ext4";
+                      };
+                      boot.loader.grub.enable = false;
+                      services.engram = {
+                        enable = true;
+                        tokensFile = "/run/secrets/engram-tokens";
+                      };
+                      programs.engram = {
+                        enable = true;
+                        url = "https://engram.example.com";
+                        namespace = "/system/agent";
+                        tokenFile = "/run/secrets/engram-token";
+                      };
+                    }
+                  ];
+                };
+                failed = builtins.filter (a: !a.assertion) sys.config.assertions;
+                svc = sys.config.systemd.services.engram.serviceConfig;
+                wrapped = sys.config.programs.engram.finalPackage;
+              in
+              assert failed == [ ];
+              assert lib.hasInfix "--tokens-file %d/tokens" svc.ExecStart;
+              pkgs.runCommand "check-engram-nixos-modules" { } ''
+                PATH="${wrapped}/bin:$PATH" engram --help | grep -q "^  engram init"
+                "${serverPkg pkgs}/bin/engramd" --version | grep -q "engramd 0.1.0"
+                touch "$out"
+              '';
+          };
+        in
+        {
+          default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          engram = self.packages.${pkgs.stdenv.hostPlatform.system}.engram;
+          engramd = self.packages.${pkgs.stdenv.hostPlatform.system}.engramd;
+          home-manager-module = hmCheck;
+        }
+        // nixosChecks
+      );
     };
 }

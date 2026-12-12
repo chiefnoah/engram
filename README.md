@@ -83,9 +83,21 @@ work-secret-token:/work,/shared/docs
 Set both `--tls-cert` and `--tls-key` for direct HTTPS, or terminate TLS at an edge proxy in front of `127.0.0.1:8420`.
 `GET /healthz` returns `200 OK` without authentication for proxy health checks.
 
-## NixOS Deployment
+## Nix Packages and Modules
 
-Add the flake input and import `nixosModules.default`:
+Flake outputs:
+
+- `packages.<system>.engram`: client binary.
+- `packages.<system>.engramd`: server binary.
+- `packages.<system>.default`: both binaries.
+- `nixosModules.server`: `services.engram` systemd server module.
+- `nixosModules.client`: `programs.engram` system client module.
+- `nixosModules.default`: imports both `nixosModules.server` and `nixosModules.client`.
+- `homeManagerModules.client` / `homeManagerModules.default`: `programs.engram` Home Manager module.
+
+### NixOS server and client
+
+Import `nixosModules.default` (or `nixosModules.server` and `nixosModules.client` separately):
 
 ```nix
 {
@@ -95,6 +107,13 @@ Add the flake input and import `nixosModules.default`:
     tokensFile = "/run/secrets/engram-tokens";
   };
 
+  programs.engram = {
+    enable = true;
+    url = "https://engram.example.com";
+    namespace = "/personal/main";
+    tokenFile = "/run/secrets/engram-token";
+  };
+
   services.caddy.virtualHosts."engram.example.com".extraConfig = ''
     reverse_proxy 127.0.0.1:8420
   '';
@@ -102,6 +121,22 @@ Add the flake input and import `nixosModules.default`:
 ```
 
 `services.engram` runs under `DynamicUser = true`, stores SQLite files in `/var/lib/engram`, and loads `tokensFile` through systemd `LoadCredential`.
+`programs.engram` wraps `engram` with `--set-default` environment variables so non-login agent processes receive defaults while shell variables and flags still override them.
+
+### Home Manager client
+
+Import `homeManagerModules.default`:
+
+```nix
+{
+  programs.engram = {
+    enable = true;
+    url = "https://engram.example.com";
+    namespace = "/personal/main";
+    tokenFile = "/run/secrets/engram-token";
+  };
+}
+```
 
 ## Build and Test
 
@@ -111,8 +146,10 @@ Run tests:
 go test -race ./...
 ```
 
-Build both binaries with Nix:
+Build packages and verify modules with Nix:
 
 ```sh
-nix build .#default
+nix flake check
+nix build .#engram
+nix build .#engramd
 ```
