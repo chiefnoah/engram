@@ -1,0 +1,262 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+
+	"engram/internal/core"
+	"engram/internal/protocol"
+)
+
+// Server limits and HTTP timeout constants.
+const (
+	DefaultMaxBodyBytes   int64 = 1 << 20
+	DefaultMaxImportBytes int64 = 16 << 20
+	MaxHeaderBytes              = 64 << 10
+
+	ReadHeaderTimeout = 10 * time.Second
+	ReadTimeout       = 30 * time.Second
+	WriteTimeout      = 30 * time.Second
+	IdleTimeout       = 120 * time.Second
+)
+
+// Options configures the HTTP handler layer.
+type Options struct {
+	MaxBodyBytes   int64
+	MaxImportBytes int64
+}
+
+// Server exposes core.Service over authenticated JSON HTTP endpoints.
+type Server struct {
+	svc            *core.Service
+	auth           *core.Authorizer
+	maxBodyBytes   int64
+	maxImportBytes int64
+	mux            *http.ServeMux
+}
+
+// New constructs a Server with the given service, authorizer, and limits.
+func New(svc *core.Service, auth *core.Authorizer, opts Options) *Server {
+	maxBody := opts.MaxBodyBytes
+	if maxBody <= 0 {
+		maxBody = DefaultMaxBodyBytes
+	}
+
+	maxImport := opts.MaxImportBytes
+	if maxImport <= 0 {
+		maxImport = DefaultMaxImportBytes
+	}
+
+	s := &Server{
+		svc:            svc,
+		auth:           auth,
+		maxBodyBytes:   maxBody,
+		maxImportBytes: maxImport,
+		mux:            http.NewServeMux(),
+	}
+
+	s.registerRoutes()
+	return s
+}
+
+// ServeHTTP dispatches HTTP requests to the configured routes.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+// NewHTTPServer builds an *http.Server with hardened timeouts and TLS defaults.
+func NewHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+		ReadTimeout:       ReadTimeout,
+		WriteTimeout:      WriteTimeout,
+		IdleTimeout:       IdleTimeout,
+		MaxHeaderBytes:    MaxHeaderBytes,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc(protocol.PathHealthz, s.handleHealth)
+	s.mux.HandleFunc(protocol.PathInit, makeRPC(s, s.maxBodyBytes, func(req protocol.InitRequest) string { return req.Namespace }, s.svc.Init))
+	s.mux.HandleFunc(protocol.PathWake, makeRPC(s, s.maxBodyBytes, func(req protocol.WakeRequest) string { return req.Namespace }, s.svc.Wake))
+	s.mux.HandleFunc(protocol.PathNote, makeRPC(s, s.maxBodyBytes, func(req protocol.NoteRequest) string { return req.Namespace }, s.svc.Note))
+	s.mux.HandleFunc(protocol.PathNap, makeRPC(s, s.maxBodyBytes, func(req protocol.NapRequest) string { return req.Namespace }, s.svc.Nap))
+	s.mux.HandleFunc(protocol.PathRecall, makeRPC(s, s.maxBodyBytes, func(req protocol.RecallRequest) string { return req.Namespace }, s.svc.Recall))
+	s.mux.HandleFunc(protocol.PathZoom, makeRPC(s, s.maxBodyBytes, func(req protocol.ZoomRequest) string { return req.Namespace }, s.svc.Zoom))
+	s.mux.HandleFunc(protocol.PathForget, makeRPC(s, s.maxBodyBytes, func(req protocol.ForgetRequest) string { return req.Namespace }, s.svc.Forget))
+	s.mux.HandleFunc(protocol.PathConfig, makeRPC(s, s.maxBodyBytes, func(req protocol.ConfigRequest) string { return req.Namespace }, s.svc.Config))
+	s.mux.HandleFunc(protocol.PathImport, makeRPC(s, s.maxImportBytes, func(req protocol.ImportRequest) string { return req.Namespace }, s.svc.Import))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, protocol.ErrBadRequest, "Method not allowed.")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+}
+
+func makeRPC[Req any, Resp any](
+	s *Server,
+	limit int64,
+	getNS func(Req) string,
+	fn func(context.Context, Req) (Resp, error),
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeErr(w, http.StatusMethodNotAllowed, protocol.ErrBadRequest, "Method not allowed.")
+			return
+		}
+
+		token, ok := bearerToken(r)
+		if !ok || s.auth.Authorize(token, "/") == core.AuthUnauthorized {
+			writeErr(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "Unauthorized.")
+			return
+		}
+
+		if !hasJSONContentType(r) {
+			writeErr(w, http.StatusUnsupportedMediaType, protocol.ErrBadRequest, "Content-Type must be application/json.")
+			return
+		}
+
+		var req Req
+		if err := decodeJSON(w, r, limit, &req); err != nil {
+			handleDecodeErr(w, err)
+			return
+		}
+
+		ns, err := core.ValidateNamespace(getNS(req))
+		if err != nil {
+			handleDomainErr(w, err)
+			return
+		}
+
+		if s.auth.Authorize(token, ns) != core.AuthAllowed {
+			writeErr(w, http.StatusForbidden, protocol.ErrForbidden, "Token cannot access namespace %s.", ns)
+			return
+		}
+
+		resp, err := fn(r.Context(), req)
+		if err != nil {
+			handleDomainErr(w, err)
+			return
+		}
+
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	raw := r.Header.Get(protocol.HeaderAuthorization)
+	if !strings.HasPrefix(raw, protocol.BearerPrefix) {
+		return "", false
+	}
+
+	token := raw[len(protocol.BearerPrefix):]
+	if token == "" || strings.ContainsAny(token, " \t\r\n") {
+		return "", false
+	}
+
+	return token, true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return err
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing JSON data")
+	}
+
+	return nil
+}
+
+func handleDecodeErr(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErr(w, http.StatusRequestEntityTooLarge, protocol.ErrPayloadTooLarge, "Request body exceeds limit.")
+		return
+	}
+
+	writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "Invalid JSON request body.")
+}
+
+func handleDomainErr(w http.ResponseWriter, err error) {
+	var domErr *core.Error
+	if !errors.As(err, &domErr) {
+		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "Internal server error.")
+		return
+	}
+
+	switch domErr.Kind {
+	case core.ErrInvalid:
+		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "%s", domErr.Message)
+	case core.ErrNotFound:
+		writeErr(w, http.StatusNotFound, protocol.ErrNotFound, "%s", domErr.Message)
+	case core.ErrConflict:
+		writeErr(w, http.StatusConflict, protocol.ErrConflict, "%s", domErr.Message)
+	case core.ErrCorrupt:
+		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "%s", domErr.Message)
+	default:
+		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "Internal server error.")
+	}
+}
+
+func writeErr(w http.ResponseWriter, status int, code protocol.ErrorCode, format string, args ...any) {
+	msg := format
+	if len(args) > 0 {
+		msg = fmt.Sprintf(format, args...)
+	}
+
+	writeJSON(w, status, protocol.ErrorResponse{
+		Code:    code,
+		Message: msg,
+	})
+}
+
+func hasJSONContentType(r *http.Request) bool {
+	ct := r.Header.Get(protocol.HeaderContentType)
+	if ct == "" {
+		return false
+	}
+
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+
+	return mediaType == protocol.ContentTypeJSON
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set(protocol.HeaderContentType, protocol.ContentTypeJSON)
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}

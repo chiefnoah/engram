@@ -1,0 +1,7 @@
+/engram
+/engramd
+/result
+/result-*
+*.db
+*.db-wal
+*.db-shm
