@@ -3,6 +3,8 @@ package core
 import (
 	"strings"
 	"testing"
+
+	"engram/internal/protocol"
 )
 
 func completeBlocks(total int) []Block {
@@ -120,8 +122,8 @@ func TestPendingMatchesOracle(t *testing.T) {
 
 func TestParseBlock(t *testing.T) {
 	valid := map[string]Block{
-		"0-1":   {Lo: 0, Hi: 2},
-		"16-31": {Lo: 16, Hi: 32},
+		"0-1":    {Lo: 0, Hi: 2},
+		"16-31":  {Lo: 16, Hi: 32},
 		"0-1023": {Lo: 0, Hi: 1024},
 	}
 	for raw, want := range valid {
@@ -245,11 +247,11 @@ func TestEntryAndDateValidation(t *testing.T) {
 		t.Fatalf("valid UTF-8 entry failed: %q, %v", got, err)
 	}
 
-	if err := ValidateDate("2026-02-28"); err != nil {
+	if err := protocol.ValidateDate("2026-02-28"); err != nil {
 		t.Fatalf("valid date rejected: %v", err)
 	}
 	for _, bad := range []string{"2026-02-30", "2027-99-99", "2026-1-1", "not-a-date"} {
-		if err := ValidateDate(bad); err == nil {
+		if err := protocol.ValidateDate(bad); err == nil {
 			t.Fatalf("invalid date %q accepted", bad)
 		}
 	}

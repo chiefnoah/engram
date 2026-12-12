@@ -27,6 +27,10 @@ const (
 	ReadTimeout       = 30 * time.Second
 	WriteTimeout      = 30 * time.Second
 	IdleTimeout       = 120 * time.Second
+
+	headerContentTypeOptions = "X-Content-Type-Options"
+	noSniffValue             = "nosniff"
+	healthStatusOK           = "ok"
 )
 
 // Options configures the HTTP handler layer.
@@ -108,7 +112,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+	writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: healthStatusOK})
 }
 
 func makeRPC[Req any, Resp any](
@@ -214,18 +218,26 @@ func handleDomainErr(w http.ResponseWriter, err error) {
 		return
 	}
 
+	status, code := http.StatusInternalServerError, protocol.ErrInternal
+	msg := "Internal server error."
+
 	switch domErr.Kind {
 	case core.ErrInvalid:
-		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "%s", domErr.Message)
+		status, code, msg = http.StatusBadRequest, protocol.ErrBadRequest, domErr.Message
 	case core.ErrNotFound:
-		writeErr(w, http.StatusNotFound, protocol.ErrNotFound, "%s", domErr.Message)
+		status, code, msg = http.StatusNotFound, protocol.ErrNotFound, domErr.Message
 	case core.ErrConflict:
-		writeErr(w, http.StatusConflict, protocol.ErrConflict, "%s", domErr.Message)
+		status, code, msg = http.StatusConflict, protocol.ErrConflict, domErr.Message
 	case core.ErrCorrupt:
-		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "%s", domErr.Message)
-	default:
-		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "Internal server error.")
+		status, code, msg = http.StatusInternalServerError, protocol.ErrInternal, domErr.Message
 	}
+
+	writeJSON(w, status, protocol.ErrorResponse{
+		Code:    code,
+		Message: msg,
+		Hint:    domErr.Hint,
+		HintArg: domErr.HintArg,
+	})
 }
 
 func writeErr(w http.ResponseWriter, status int, code protocol.ErrorCode, format string, args ...any) {
@@ -255,7 +267,7 @@ func hasJSONContentType(r *http.Request) bool {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set(headerContentTypeOptions, noSniffValue)
 	w.Header().Set(protocol.HeaderContentType, protocol.ContentTypeJSON)
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)

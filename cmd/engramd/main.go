@@ -105,6 +105,7 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) er
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	select {
 	case err := <-errCh:

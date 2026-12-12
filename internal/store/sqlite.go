@@ -69,21 +69,19 @@ type SQLiteStore struct {
 // Open opens or creates the SQLite database at path and applies WAL pragmas and schema.
 func Open(path string) (*SQLiteStore, error) {
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
-		dir := filepath.Dir(path)
-		if dir != "" && dir != "." {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, dirPerm); err != nil {
 				return nil, fmt.Errorf("create database directory: %w", err)
 			}
 		}
 	}
 
-	dsn := buildDSN(path)
-	db, err := sql.Open(driverName, dsn)
+	db, err := sql.Open(driverName, buildDSN(path))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
 
-	// Keep one permanent connection so writes serialize without SQLITE_BUSY and pragmas persist.
+	// Keep one permanent connection so writes serialize cleanly and pragmas persist.
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(0)
@@ -111,73 +109,49 @@ func (s *SQLiteStore) Close() error {
 
 // InitNamespace creates ns when absent and returns its memory count and config.
 func (s *SQLiteStore) InitNamespace(ctx context.Context, ns string) (core.InitResult, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return core.InitResult{}, err
-	}
-	defer rollback(tx)
+	var out core.InitResult
+	err := s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(
+			ctx,
+			"INSERT OR IGNORE INTO namespaces (path, created_at) VALUES (?, ?)",
+			ns,
+			time.Now().UTC().Format(time.RFC3339),
+		)
+		if err != nil {
+			return err
+		}
 
-	res, err := tx.ExecContext(
-		ctx,
-		"INSERT OR IGNORE INTO namespaces (path, created_at) VALUES (?, ?)",
-		ns,
-		time.Now().UTC().Format(time.RFC3339),
-	)
-	if err != nil {
-		return core.InitResult{}, err
-	}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
 
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return core.InitResult{}, err
-	}
+		count, err := queryLogLen(ctx, tx, ns)
+		if err != nil {
+			return err
+		}
 
-	count, err := queryLogLen(ctx, tx, ns)
-	if err != nil {
-		return core.InitResult{}, err
-	}
+		cfg, err := queryConfig(ctx, tx, ns)
+		if err != nil {
+			return err
+		}
 
-	cfg, err := queryConfig(ctx, tx, ns)
-	if err != nil {
-		return core.InitResult{}, err
-	}
+		out = core.InitResult{Created: affected > 0, MemoryCount: count, Config: cfg}
+		return nil
+	})
 
-	if err := tx.Commit(); err != nil {
-		return core.InitResult{}, err
-	}
-
-	return core.InitResult{
-		Created:     affected > 0,
-		MemoryCount: count,
-		Config:      cfg,
-	}, nil
+	return out, err
 }
 
-// ReadTx executes fn against a consistent read-only snapshot of namespace ns.
+// ReadTx runs fn against a consistent read-only snapshot of namespace ns.
 func (s *SQLiteStore) ReadTx(ctx context.Context, ns string, fn func(core.ReadView) error) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer rollback(tx)
-
-	exists, err := queryNamespaceExists(ctx, tx, ns)
-	if err != nil {
-		return err
-	}
-
-	view := &sqliteView{
-		ctx:    ctx,
-		tx:     tx,
-		ns:     ns,
-		exists: exists,
-	}
-
-	if err := fn(view); err != nil {
-		return err
-	}
-
-	return tx.Commit()
+	return s.withTx(ctx, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
+		exists, err := queryNSExists(ctx, tx, ns)
+		if err != nil {
+			return err
+		}
+		return fn(&sqliteView{ctx: ctx, tx: tx, ns: ns, exists: exists})
+	})
 }
 
 // AppendMemories appends items atomically and assigns dense sequential IDs.
@@ -187,264 +161,215 @@ func (s *SQLiteStore) AppendMemories(
 	items []protocol.ImportItem,
 	mode core.DateCheckMode,
 ) (int, int, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer rollback(tx)
-
-	exists, err := queryNamespaceExists(ctx, tx, ns)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	if !exists {
-		return 0, 0, core.NewError(core.ErrNotFound, "No memory at %s.", ns)
-	}
-
-	baseID, err := queryLogLen(ctx, tx, ns)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	if mode == core.DateCheckMonotonic && baseID > 0 {
-		var lastDate string
-		err = tx.QueryRowContext(
-			ctx,
-			"SELECT date FROM memories WHERE namespace = ? AND id = ?",
-			ns,
-			baseID-1,
-		).Scan(&lastDate)
+	var baseID, total int
+	err := s.writeNS(ctx, ns, func(tx *sql.Tx) error {
+		var err error
+		baseID, err = queryLogLen(ctx, tx, ns)
 		if err != nil {
-			return 0, 0, err
+			return err
 		}
 
-		if items[0].Date < lastDate {
-			return 0, 0, core.NewError(
-				core.ErrInvalid,
-				"item 1: date %s precedes the previous memory (%s).",
-				items[0].Date,
-				lastDate,
-			)
+		if mode == core.DateCheckMonotonic && baseID > 0 {
+			var lastDate string
+			err = tx.QueryRowContext(
+				ctx,
+				"SELECT date FROM memories WHERE namespace = ? AND id = ?",
+				ns,
+				baseID-1,
+			).Scan(&lastDate)
+			if err != nil {
+				return err
+			}
+			if items[0].Date < lastDate {
+				return core.NewError(
+					core.ErrInvalid,
+					"item 1: date %s precedes the previous memory (%s).",
+					items[0].Date,
+					lastDate,
+				)
+			}
 		}
-	}
 
-	stmt, err := tx.PrepareContext(
-		ctx,
-		"INSERT INTO memories (namespace, id, date, text) VALUES (?, ?, ?, ?)",
-	)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer stmt.Close()
-
-	for idx, item := range items {
-		if _, err := stmt.ExecContext(ctx, ns, baseID+idx, item.Date, item.Text); err != nil {
-			return 0, 0, err
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO memories (namespace, id, date, text) VALUES (?, ?, ?, ?)")
+		if err != nil {
+			return err
 		}
-	}
+		defer stmt.Close()
 
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
+		for idx, item := range items {
+			if _, err := stmt.ExecContext(ctx, ns, baseID+idx, item.Date, item.Text); err != nil {
+				return err
+			}
+		}
 
-	return baseID, baseID + len(items), nil
+		total = baseID + len(items)
+		return nil
+	})
+
+	return baseID, total, err
 }
 
 // PutSummary stores one summary node only when it is the next dense node at its level.
 func (s *SQLiteStore) PutSummary(ctx context.Context, ns string, blk core.Block, summary string) (core.PutStatus, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer rollback(tx)
+	status := core.PutSaved
+	err := s.writeNS(ctx, ns, func(tx *sql.Tx) error {
+		size := blk.Size()
+		idx := blk.Lo / size
 
-	exists, err := queryNamespaceExists(ctx, tx, ns)
-	if err != nil {
-		return 0, err
-	}
+		var dummy int
+		err := tx.QueryRowContext(
+			ctx,
+			"SELECT 1 FROM tree_nodes WHERE namespace = ? AND size = ? AND idx = ?",
+			ns,
+			size,
+			idx,
+		).Scan(&dummy)
+		if err == nil {
+			status = core.PutAlreadySettled
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 
-	if !exists {
-		return 0, core.NewError(core.ErrNotFound, "No memory at %s.", ns)
-	}
-
-	size := blk.Size()
-	idx := blk.Lo / size
-
-	var dummy int
-	err = tx.QueryRowContext(
-		ctx,
-		"SELECT 1 FROM tree_nodes WHERE namespace = ? AND size = ? AND idx = ?",
-		ns,
-		size,
-		idx,
-	).Scan(&dummy)
-	if err == nil {
-		return core.PutAlreadySettled, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-
-	total, err := queryLogLen(ctx, tx, ns)
-	if err != nil {
-		return 0, err
-	}
-
-	if blk.Hi > total {
-		return core.PutWrongOrder, nil
-	}
-
-	have, err := queryLevelCount(ctx, tx, ns, size)
-	if err != nil {
-		return 0, err
-	}
-
-	if have != idx {
-		return core.PutWrongOrder, nil
-	}
-
-	// Ensure both child summaries already exist for blocks above size 2.
-	if size > 2 {
-		childSize := size / 2
-		childHave, err := queryLevelCount(ctx, tx, ns, childSize)
+		total, err := queryLogLen(ctx, tx, ns)
 		if err != nil {
-			return 0, err
+			return err
+		}
+		if blk.Hi > total {
+			status = core.PutWrongOrder
+			return nil
 		}
 
-		needChildren := blk.Hi / childSize
-		if childHave < needChildren {
-			return core.PutWrongOrder, nil
-		}
-	}
-
-	_, err = tx.ExecContext(
-		ctx,
-		"INSERT INTO tree_nodes (namespace, size, idx, summary) VALUES (?, ?, ?, ?)",
-		ns,
-		size,
-		idx,
-		summary,
-	)
-	if err != nil {
-		return 0, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-
-	return core.PutSaved, nil
-}
-
-// DropSummaries deletes blk and every later or higher summary to preserve dense prefixes.
-func (s *SQLiteStore) DropSummaries(ctx context.Context, ns string, blk core.Block) ([]core.Block, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer rollback(tx)
-
-	exists, err := queryNamespaceExists(ctx, tx, ns)
-	if err != nil {
-		return nil, err
-	}
-
-	if !exists {
-		return nil, core.NewError(core.ErrNotFound, "No memory at %s.", ns)
-	}
-
-	total, err := queryLogLen(ctx, tx, ns)
-	if err != nil {
-		return nil, err
-	}
-
-	var gone []core.Block
-
-	for size := blk.Size(); size <= total; size *= 2 {
-		k := blk.Lo / size
-		n, err := queryLevelCount(ctx, tx, ns, size)
+		have, err := queryLevelCount(ctx, tx, ns, size)
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if have != idx {
+			status = core.PutWrongOrder
+			return nil
 		}
 
-		if n <= k {
-			continue
-		}
-
-		for i := k; i < n; i++ {
-			gone = append(gone, core.Block{Lo: i * size, Hi: (i + 1) * size})
+		if size > 2 {
+			childSize := size / 2
+			childHave, err := queryLevelCount(ctx, tx, ns, childSize)
+			if err != nil {
+				return err
+			}
+			if childHave < blk.Hi/childSize {
+				status = core.PutWrongOrder
+				return nil
+			}
 		}
 
 		_, err = tx.ExecContext(
 			ctx,
-			"DELETE FROM tree_nodes WHERE namespace = ? AND size = ? AND idx >= ?",
+			"INSERT INTO tree_nodes (namespace, size, idx, summary) VALUES (?, ?, ?, ?)",
 			ns,
 			size,
-			k,
+			idx,
+			summary,
 		)
+		return err
+	})
+
+	return status, err
+}
+
+// DropSummaries deletes blk and every later or higher summary to preserve dense prefixes.
+func (s *SQLiteStore) DropSummaries(ctx context.Context, ns string, blk core.Block) ([]core.Block, error) {
+	var gone []core.Block
+	err := s.writeNS(ctx, ns, func(tx *sql.Tx) error {
+		total, err := queryLogLen(ctx, tx, ns)
 		if err != nil {
-			return nil, err
+			return err
 		}
-	}
 
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
+		for size := blk.Size(); size <= total; size *= 2 {
+			k := blk.Lo / size
+			n, err := queryLevelCount(ctx, tx, ns, size)
+			if err != nil {
+				return err
+			}
+			if n <= k {
+				continue
+			}
 
-	return gone, nil
+			for i := k; i < n; i++ {
+				gone = append(gone, core.Block{Lo: i * size, Hi: (i + 1) * size})
+			}
+
+			_, err = tx.ExecContext(
+				ctx,
+				"DELETE FROM tree_nodes WHERE namespace = ? AND size = ? AND idx >= ?",
+				ns,
+				size,
+				k,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	return gone, err
 }
 
 // UpdateConfig writes or deletes per-namespace knob overrides and returns the new Config.
 func (s *SQLiteStore) UpdateConfig(ctx context.Context, ns string, updates map[string]*int) (core.Config, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return core.Config{}, err
-	}
-	defer rollback(tx)
-
-	exists, err := queryNamespaceExists(ctx, tx, ns)
-	if err != nil {
-		return core.Config{}, err
-	}
-
-	if !exists {
-		return core.Config{}, core.NewError(core.ErrNotFound, "No memory at %s.", ns)
-	}
-
-	for key, valPtr := range updates {
-		if valPtr == nil {
-			_, err = tx.ExecContext(
-				ctx,
-				"DELETE FROM namespace_config WHERE namespace = ? AND key = ?",
-				ns,
-				key,
-			)
-		} else {
-			_, err = tx.ExecContext(
-				ctx,
-				"INSERT INTO namespace_config (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
-				ns,
-				key,
-				*valPtr,
-			)
+	var cfg core.Config
+	err := s.writeNS(ctx, ns, func(tx *sql.Tx) error {
+		for key, valPtr := range updates {
+			var err error
+			if valPtr == nil {
+				_, err = tx.ExecContext(ctx, "DELETE FROM namespace_config WHERE namespace = ? AND key = ?", ns, key)
+			} else {
+				_, err = tx.ExecContext(
+					ctx,
+					"INSERT INTO namespace_config (namespace, key, value) VALUES (?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+					ns,
+					key,
+					*valPtr,
+				)
+			}
+			if err != nil {
+				return err
+			}
 		}
 
+		var err error
+		cfg, err = queryConfig(ctx, tx, ns)
+		return err
+	})
+
+	return cfg, err
+}
+
+func (s *SQLiteStore) withTx(ctx context.Context, opts *sql.TxOptions, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) writeNS(ctx context.Context, ns string, fn func(*sql.Tx) error) error {
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		exists, err := queryNSExists(ctx, tx, ns)
 		if err != nil {
-			return core.Config{}, err
+			return err
 		}
-	}
-
-	cfg, err := queryConfig(ctx, tx, ns)
-	if err != nil {
-		return core.Config{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
-		return core.Config{}, err
-	}
-
-	return cfg, nil
+		if !exists {
+			return core.NewHintError(core.ErrNotFound, protocol.HintInit, "", "No memory at %s.", ns)
+		}
+		return fn(tx)
+	})
 }
 
 type sqliteView struct {
@@ -454,17 +379,9 @@ type sqliteView struct {
 	exists bool
 }
 
-func (v *sqliteView) Exists() bool {
-	return v.exists
-}
-
-func (v *sqliteView) Config() (core.Config, error) {
-	return queryConfig(v.ctx, v.tx, v.ns)
-}
-
-func (v *sqliteView) LogLen() (int, error) {
-	return queryLogLen(v.ctx, v.tx, v.ns)
-}
+func (v *sqliteView) Exists() bool                 { return v.exists }
+func (v *sqliteView) Config() (core.Config, error) { return queryConfig(v.ctx, v.tx, v.ns) }
+func (v *sqliteView) LogLen() (int, error)         { return queryLogLen(v.ctx, v.tx, v.ns) }
 
 func (v *sqliteView) LogGet(id int) (protocol.Entry, error) {
 	var e protocol.Entry
@@ -474,10 +391,7 @@ func (v *sqliteView) LogGet(id int) (protocol.Entry, error) {
 		v.ns,
 		id,
 	).Scan(&e.ID, &e.Date, &e.Text)
-	if err != nil {
-		return protocol.Entry{}, err
-	}
-	return e, nil
+	return e, err
 }
 
 func (v *sqliteView) LogSlice(lo, hi int) ([]protocol.Entry, error) {
@@ -501,12 +415,7 @@ func (v *sqliteView) LogSlice(lo, hi int) ([]protocol.Entry, error) {
 		}
 		out = append(out, e)
 	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return out, nil
+	return out, rows.Err()
 }
 
 func (v *sqliteView) LogScan(fn func(protocol.Entry) error) error {
@@ -529,30 +438,23 @@ func (v *sqliteView) LogScan(fn func(protocol.Entry) error) error {
 			return err
 		}
 	}
-
 	return rows.Err()
 }
 
 func (v *sqliteView) TreeGet(blk core.Block) (string, bool, error) {
 	size := blk.Size()
-	idx := blk.Lo / size
-
 	var summary string
 	err := v.tx.QueryRowContext(
 		v.ctx,
 		"SELECT summary FROM tree_nodes WHERE namespace = ? AND size = ? AND idx = ?",
 		v.ns,
 		size,
-		idx,
+		blk.Lo/size,
 	).Scan(&summary)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
-	if err != nil {
-		return "", false, err
-	}
-
-	return summary, true, nil
+	return summary, err == nil, err
 }
 
 func (v *sqliteView) TreeCounts() (map[int]int, error) {
@@ -574,24 +476,16 @@ func (v *sqliteView) TreeCounts() (map[int]int, error) {
 		}
 		counts[size] = count
 	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return counts, nil
+	return counts, rows.Err()
 }
 
-func queryNamespaceExists(ctx context.Context, tx *sql.Tx, ns string) (bool, error) {
+func queryNSExists(ctx context.Context, tx *sql.Tx, ns string) (bool, error) {
 	var dummy int
 	err := tx.QueryRowContext(ctx, "SELECT 1 FROM namespaces WHERE path = ?", ns).Scan(&dummy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
 }
 
 func queryLogLen(ctx context.Context, tx *sql.Tx, ns string) (int, error) {
@@ -627,7 +521,6 @@ func queryConfig(ctx context.Context, tx *sql.Tx, ns string) (core.Config, error
 		}
 		over[key] = val
 	}
-
 	if err := rows.Err(); err != nil {
 		return core.Config{}, err
 	}
@@ -639,13 +532,8 @@ func buildDSN(path string) string {
 	if path == ":memory:" || strings.HasPrefix(path, "file:") {
 		return path
 	}
-
 	return fmt.Sprintf(
 		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)",
 		path,
 	)
-}
-
-func rollback(tx *sql.Tx) {
-	_ = tx.Rollback()
 }

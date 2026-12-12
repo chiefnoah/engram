@@ -136,6 +136,27 @@ func TestCLIFullWorkflow(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "Forgot 1 summary, from 0-1 up. Run: engram nap") {
 		t.Fatalf("forget = (%d, %q)", code, out)
 	}
+
+	// Global flag overrides environment namespace and structured hints append recovery orders.
+	code, out, errOut = runCLI(ts, env, "-n", "/work/override", "init")
+	if code != 0 || !strings.Contains(out, "Created /work/override.") {
+		t.Fatalf("flag namespace override = (%d, %q, %q)", code, out, errOut)
+	}
+
+	code, _, errOut = runCLI(ts, env, "zoom", "1048576-2097151")
+	if code != 1 || !strings.Contains(errOut, "Run: engram wake") {
+		t.Fatalf("zoom beyond memory hint = (%d, %q)", code, errOut)
+	}
+
+	// Missing command prints usage and exits 0; unknown command exits 1.
+	code, out, _ = runCLI(ts, env)
+	if code != 0 || !strings.Contains(out, "engram init") {
+		t.Fatalf("no-arg usage = (%d, %q)", code, out)
+	}
+	code, _, errOut = runCLI(ts, env, "bogus")
+	if code != 1 || !strings.Contains(errOut, "No such command: bogus") {
+		t.Fatalf("unknown cmd = (%d, %q)", code, errOut)
+	}
 }
 
 func TestCLIRejectsPlainHTTPNonLoopback(t *testing.T) {

@@ -10,25 +10,21 @@ import (
 	"engram/internal/protocol"
 )
 
-// Service executes all memory operations against an injected Store and clock.
+// Service executes memory operations against an injected Store and clock.
 type Service struct {
 	store Store
 	now   func() time.Time
 }
 
-// NewService constructs a Service with the provided store and UTC clock.
+// NewService builds a Service with the provided store and UTC clock.
 func NewService(store Store, now func() time.Time) *Service {
 	if now == nil {
 		now = time.Now
 	}
-
-	return &Service{
-		store: store,
-		now:   now,
-	}
+	return &Service{store: store, now: now}
 }
 
-// Init creates a namespace if absent and returns its current metadata.
+// Init creates a namespace when absent and returns its metadata.
 func (s *Service) Init(ctx context.Context, req protocol.InitRequest) (protocol.InitResponse, error) {
 	ns, err := ValidateNamespace(req.Namespace)
 	if err != nil {
@@ -51,50 +47,28 @@ func (s *Service) Init(ctx context.Context, req protocol.InitRequest) (protocol.
 
 // Wake renders one paginated part of the memory context at snapshot T.
 func (s *Service) Wake(ctx context.Context, req protocol.WakeRequest) (protocol.WakeResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.WakeResponse{}, err
-	}
-
 	part := req.Part
 	if part == 0 {
 		part = 1
 	}
-
 	if part < 1 {
 		return protocol.WakeResponse{}, newErr(ErrInvalid, "Part must be at least 1.")
 	}
 
 	var resp protocol.WakeResponse
-
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-
-		cfg, err := view.Config()
+	err := s.readNS(ctx, req.Namespace, func(_ string, view ReadView) error {
+		cfg, now, err := readMeta(view)
 		if err != nil {
 			return err
 		}
 
-		now, err := view.LogLen()
+		total, err := resolveSnapshot(req.SnapshotT, now)
 		if err != nil {
 			return err
-		}
-
-		total := now
-		if req.SnapshotT != nil {
-			if *req.SnapshotT < 0 {
-				return newErr(ErrInvalid, "T must be non-negative.")
-			}
-			if *req.SnapshotT > now {
-				return newErr(ErrInvalid, "T=%d, but the log holds %s.", *req.SnapshotT, Plural(now, "memory"))
-			}
-			total = *req.SnapshotT
 		}
 
 		if total == 0 {
-			resp = protocol.WakeResponse{Status: protocol.WakeStatusEmpty, Total: 0}
+			resp = protocol.WakeResponse{Status: protocol.WakeStatusEmpty}
 			return nil
 		}
 
@@ -104,33 +78,20 @@ func (s *Service) Wake(ctx context.Context, req protocol.WakeRequest) (protocol.
 		}
 
 		if missing != nil {
-			counts, err := view.TreeCounts()
-			if err != nil {
-				return err
-			}
-
-			nap, err := buildNextNap(view, cfg, counts, total)
-			if err != nil {
-				return err
-			}
-
-			if nap == nil {
-				return newErr(ErrCorrupt, "The summary of #%s is blank.", missing.String())
-			}
-
-			resp = protocol.WakeResponse{
-				Status:       protocol.WakeStatusNeedsNap,
-				Total:        total,
-				MissingBlock: missing.String(),
-				PendingCount: PendingCount(counts, total),
-				NextNap:      nap,
-			}
-			return nil
+			resp, err = buildWakeNeedsNap(view, cfg, total, *missing)
+			return err
 		}
 
 		parts := Paginate(lines, cfg.PartLines, cfg.PartChars)
 		if part > len(parts) {
-			return newErr(ErrInvalid, "No part %d: the memory has %s.", part, Plural(len(parts), "part"))
+			return NewHintError(
+				ErrInvalid,
+				protocol.HintWake,
+				"",
+				"No part %d: the memory has %s.",
+				part,
+				protocol.Plural(len(parts), "part"),
+			)
 		}
 
 		resp = protocol.WakeResponse{
@@ -142,20 +103,9 @@ func (s *Service) Wake(ctx context.Context, req protocol.WakeRequest) (protocol.
 		}
 
 		if part == len(parts) {
-			counts, err := view.TreeCounts()
-			if err != nil {
-				return err
-			}
-
-			nap, err := buildNextNap(view, cfg, counts, total)
-			if err != nil {
-				return err
-			}
-
-			resp.NextNap = nap
+			resp.NextNap, err = readNextNap(view, cfg, total)
 		}
-
-		return nil
+		return err
 	})
 
 	return resp, err
@@ -163,27 +113,14 @@ func (s *Service) Wake(ctx context.Context, req protocol.WakeRequest) (protocol.
 
 // Note appends one memory line and returns the next due compression if any.
 func (s *Service) Note(ctx context.Context, req protocol.NoteRequest) (protocol.NoteResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.NoteResponse{}, err
-	}
-
 	date := req.Date
 	if date == "" {
-		date = s.now().UTC().Format(DateLayout)
-	} else if err := ValidateDate(date); err != nil {
-		return protocol.NoteResponse{}, err
+		date = s.now().UTC().Format(protocol.DateLayout)
+	} else if err := protocol.ValidateDate(date); err != nil {
+		return protocol.NoteResponse{}, newErr(ErrInvalid, "%s.", err.Error())
 	}
 
-	var cfg Config
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-		var cfgErr error
-		cfg, cfgErr = view.Config()
-		return cfgErr
-	})
+	ns, cfg, err := s.readConfig(ctx, req.Namespace)
 	if err != nil {
 		return protocol.NoteResponse{}, err
 	}
@@ -198,34 +135,38 @@ func (s *Service) Note(ctx context.Context, req protocol.NoteRequest) (protocol.
 		return protocol.NoteResponse{}, err
 	}
 
-	var nextNap *protocol.NapPrompt
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		counts, err := view.TreeCounts()
-		if err != nil {
-			return err
-		}
-		nextNap, err = buildNextNap(view, cfg, counts, baseID+1)
-		return err
-	})
+	nextNap, err := s.nextNapAt(ctx, ns, baseID+1)
 	if err != nil {
 		return protocol.NoteResponse{}, err
 	}
 
-	return protocol.NoteResponse{
-		ID:      baseID,
-		NextNap: nextNap,
-	}, nil
+	return protocol.NoteResponse{ID: baseID, NextNap: nextNap}, nil
 }
 
 // Nap returns the next pending compression or submits one completed summary.
 func (s *Service) Nap(ctx context.Context, req protocol.NapRequest) (protocol.NapResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.NapResponse{}, err
-	}
-
 	if req.BlockID == "" {
-		return s.napPromptOnly(ctx, ns)
+		var resp protocol.NapResponse
+		err := s.readNS(ctx, req.Namespace, func(_ string, view ReadView) error {
+			cfg, total, err := readMeta(view)
+			if err != nil {
+				return err
+			}
+
+			nap, err := readNextNap(view, cfg, total)
+			if err != nil {
+				return err
+			}
+
+			if nap == nil {
+				resp = protocol.NapResponse{Status: protocol.NapStatusNothingPending}
+				return nil
+			}
+
+			resp = protocol.NapResponse{Status: protocol.NapStatusPrompt, NextNap: nap}
+			return nil
+		})
+		return resp, err
 	}
 
 	blk, err := ParseBlock(req.BlockID)
@@ -233,23 +174,16 @@ func (s *Service) Nap(ctx context.Context, req protocol.NapRequest) (protocol.Na
 		return protocol.NapResponse{}, err
 	}
 
+	var ns string
 	var cfg Config
 	var total int
 	var nextPending *Block
 	var settled bool
 
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-
+	err = s.readNS(ctx, req.Namespace, func(validNS string, view ReadView) error {
+		ns = validNS
 		var readErr error
-		cfg, readErr = view.Config()
-		if readErr != nil {
-			return readErr
-		}
-
-		total, readErr = view.LogLen()
+		cfg, total, readErr = readMeta(view)
 		if readErr != nil {
 			return readErr
 		}
@@ -259,8 +193,7 @@ func (s *Service) Nap(ctx context.Context, req protocol.NapRequest) (protocol.Na
 			return readErr
 		}
 
-		todo := Pending(counts, total, 1)
-		if len(todo) > 0 {
+		if todo := Pending(counts, total, 1); len(todo) > 0 {
 			b := todo[0]
 			nextPending = &b
 		}
@@ -277,24 +210,26 @@ func (s *Service) Nap(ctx context.Context, req protocol.NapRequest) (protocol.Na
 	}
 
 	if blk != *nextPending {
-		if settled {
-			nextNap, err := s.readNextNap(ctx, ns, total)
-			if err != nil {
-				return protocol.NapResponse{}, err
-			}
-			return protocol.NapResponse{
-				Status:  protocol.NapStatusAlreadySettled,
-				BlockID: blk.String(),
-				NextNap: nextNap,
-			}, nil
+		if !settled {
+			return protocol.NapResponse{}, NewHintError(
+				ErrConflict,
+				protocol.HintNap,
+				"",
+				"Wrong block: %s. Blocks are built in order; the next is %s.",
+				req.BlockID,
+				nextPending.String(),
+			)
 		}
 
-		return protocol.NapResponse{}, newErr(
-			ErrConflict,
-			"Wrong block: %s. Blocks are built in order; the next is %s.",
-			req.BlockID,
-			nextPending.String(),
-		)
+		nextNap, err := s.nextNapAt(ctx, ns, total)
+		if err != nil {
+			return protocol.NapResponse{}, err
+		}
+		return protocol.NapResponse{
+			Status:  protocol.NapStatusAlreadySettled,
+			BlockID: blk.String(),
+			NextNap: nextNap,
+		}, nil
 	}
 
 	summary, err := CheckEntry(req.Summary, cfg.EntryChars)
@@ -307,41 +242,28 @@ func (s *Service) Nap(ctx context.Context, req protocol.NapRequest) (protocol.Na
 		return protocol.NapResponse{}, err
 	}
 
-	nextNap, err := s.readNextNap(ctx, ns, total)
-	if err != nil {
-		return protocol.NapResponse{}, err
-	}
-
-	if status == PutAlreadySettled {
-		return protocol.NapResponse{
-			Status:  protocol.NapStatusAlreadySettled,
-			BlockID: blk.String(),
-			NextNap: nextNap,
-		}, nil
-	}
-
 	if status == PutWrongOrder {
 		return protocol.NapResponse{}, newErr(ErrConflict, "%s was settled or forgotten meanwhile.", blk.String())
 	}
 
-	return protocol.NapResponse{
-		Status:  protocol.NapStatusSaved,
-		BlockID: blk.String(),
-		NextNap: nextNap,
-	}, nil
+	nextNap, err := s.nextNapAt(ctx, ns, total)
+	if err != nil {
+		return protocol.NapResponse{}, err
+	}
+
+	napStatus := protocol.NapStatusSaved
+	if status == PutAlreadySettled {
+		napStatus = protocol.NapStatusAlreadySettled
+	}
+
+	return protocol.NapResponse{Status: napStatus, BlockID: blk.String(), NextNap: nextNap}, nil
 }
 
 // Recall searches all memories in a namespace with a case-insensitive RE2 regex.
 func (s *Service) Recall(ctx context.Context, req protocol.RecallRequest) (protocol.RecallResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.RecallResponse{}, err
-	}
-
 	if req.Pattern == "" {
 		return protocol.RecallResponse{}, newErr(ErrInvalid, "Search regex is required.")
 	}
-
 	if len(req.Pattern) > MaxPatternLen {
 		return protocol.RecallResponse{}, newErr(ErrInvalid, "Regex exceeds %d bytes.", MaxPatternLen)
 	}
@@ -352,23 +274,17 @@ func (s *Service) Recall(ctx context.Context, req protocol.RecallRequest) (proto
 	}
 
 	var resp protocol.RecallResponse
-
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-
+	err = s.readNS(ctx, req.Namespace, func(_ string, view ReadView) error {
 		cfg, err := view.Config()
 		if err != nil {
 			return err
 		}
 
-		hits := 0
-		totalBytes := 0
+		hits, totalBytes := 0, 0
 		var matches []string
 
-		scanErr := view.LogScan(func(e protocol.Entry) error {
-			line := formatEntry(e)
+		err = view.LogScan(func(e protocol.Entry) error {
+			line := fmt.Sprintf("#%d %s %s", e.ID, e.Date, e.Text)
 			if !pat.MatchString(line) {
 				return nil
 			}
@@ -381,11 +297,10 @@ func (s *Service) Recall(ctx context.Context, req protocol.RecallRequest) (proto
 				totalBytes -= len(matches[0]) + 1
 				matches = matches[1:]
 			}
-
 			return nil
 		})
-		if scanErr != nil {
-			return scanErr
+		if err != nil {
+			return err
 		}
 
 		resp = protocol.RecallResponse{
@@ -401,37 +316,33 @@ func (s *Service) Recall(ctx context.Context, req protocol.RecallRequest) (proto
 
 // Zoom opens one tree block into its two child halves.
 func (s *Service) Zoom(ctx context.Context, req protocol.ZoomRequest) (protocol.ZoomResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.ZoomResponse{}, err
-	}
-
 	blk, err := ParseBlock(req.BlockID)
 	if err != nil {
 		return protocol.ZoomResponse{}, err
 	}
 
 	var resp protocol.ZoomResponse
-
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-
+	err = s.readNS(ctx, req.Namespace, func(_ string, view ReadView) error {
 		total, err := view.LogLen()
 		if err != nil {
 			return err
 		}
 
 		if blk.Lo >= total {
-			return newErr(ErrInvalid, "#%s is beyond the memory: it holds %s.", req.BlockID, Plural(total, "memory"))
+			return NewHintError(
+				ErrInvalid,
+				protocol.HintWake,
+				"",
+				"#%s is beyond the memory: it holds %s.",
+				req.BlockID,
+				protocol.Plural(total, "memory"),
+			)
 		}
 
 		mid := (blk.Lo + blk.Hi) / 2
-		children := [2]Block{{Lo: blk.Lo, Hi: mid}, {Lo: mid, Hi: blk.Hi}}
 		halves := make([]protocol.ZoomHalf, 0, 2)
 
-		for _, child := range children {
+		for _, child := range [2]Block{{blk.Lo, mid}, {mid, blk.Hi}} {
 			if child.Lo >= total {
 				continue
 			}
@@ -449,9 +360,7 @@ func (s *Service) Zoom(ctx context.Context, req protocol.ZoomRequest) (protocol.
 			if err != nil {
 				return err
 			}
-
 			halves = append(halves, protocol.ZoomHalf{
-				IsRaw:      false,
 				BlockID:    child.String(),
 				Summary:    summary,
 				Compressed: ok,
@@ -494,40 +403,30 @@ func (s *Service) Forget(ctx context.Context, req protocol.ForgetRequest) (proto
 
 // Config reads or updates per-namespace configuration knobs.
 func (s *Service) Config(ctx context.Context, req protocol.ConfigRequest) (protocol.ConfigResponse, error) {
+	if len(req.Updates) == 0 {
+		_, cfg, err := s.readConfig(ctx, req.Namespace)
+		if err != nil {
+			return protocol.ConfigResponse{}, err
+		}
+		return protocol.ConfigResponse{Knobs: cfg.Views()}, nil
+	}
+
 	ns, err := ValidateNamespace(req.Namespace)
 	if err != nil {
 		return protocol.ConfigResponse{}, err
 	}
 
-	if len(req.Updates) == 0 {
-		var resp protocol.ConfigResponse
-		err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-			if !view.Exists() {
-				return missingNamespaceErr(ns)
-			}
-			cfg, err := view.Config()
-			if err != nil {
-				return err
-			}
-			resp = protocol.ConfigResponse{Knobs: cfg.Views()}
-			return nil
-		})
-		return resp, err
-	}
-
 	normalized := make(map[string]*int, len(req.Updates))
 	for rawKey, valPtr := range req.Updates {
 		key := strings.ToUpper(strings.TrimSpace(rawKey))
-		if !IsValidKnob(key) {
+		if !protocol.IsValidKnob(key) {
 			return protocol.ConfigResponse{}, newErr(ErrInvalid, "%s is not a size.", rawKey)
 		}
-
 		if valPtr != nil {
 			if err := ValidateKnobVal(key, *valPtr); err != nil {
 				return protocol.ConfigResponse{}, err
 			}
 		}
-
 		normalized[key] = valPtr
 	}
 
@@ -535,30 +434,16 @@ func (s *Service) Config(ctx context.Context, req protocol.ConfigRequest) (proto
 	if err != nil {
 		return protocol.ConfigResponse{}, err
 	}
-
 	return protocol.ConfigResponse{Knobs: cfg.Views()}, nil
 }
 
 // Import validates and appends a batch of historical dated memories atomically.
 func (s *Service) Import(ctx context.Context, req protocol.ImportRequest) (protocol.ImportResponse, error) {
-	ns, err := ValidateNamespace(req.Namespace)
-	if err != nil {
-		return protocol.ImportResponse{}, err
-	}
-
 	if len(req.Items) == 0 {
 		return protocol.ImportResponse{}, newErr(ErrInvalid, "Import contains no memories.")
 	}
 
-	var cfg Config
-	err = s.store.ReadTx(ctx, ns, func(view ReadView) error {
-		if !view.Exists() {
-			return missingNamespaceErr(ns)
-		}
-		var readErr error
-		cfg, readErr = view.Config()
-		return readErr
-	})
+	ns, cfg, err := s.readConfig(ctx, req.Namespace)
 	if err != nil {
 		return protocol.ImportResponse{}, err
 	}
@@ -568,10 +453,9 @@ func (s *Service) Import(ctx context.Context, req protocol.ImportRequest) (proto
 
 	for idx, item := range req.Items {
 		lineNum := idx + 1
-		if err := ValidateDate(item.Date); err != nil {
-			return protocol.ImportResponse{}, newErr(ErrInvalid, "item %d: %s", lineNum, err.Error())
+		if err := protocol.ValidateDate(item.Date); err != nil {
+			return protocol.ImportResponse{}, newErr(ErrInvalid, "item %d: %s.", lineNum, err.Error())
 		}
-
 		if item.Date < prevDate {
 			return protocol.ImportResponse{}, newErr(
 				ErrInvalid,
@@ -609,75 +493,75 @@ func (s *Service) Import(ctx context.Context, req protocol.ImportRequest) (proto
 		return protocol.ImportResponse{}, err
 	}
 
-	return protocol.ImportResponse{
-		BaseID:       baseID,
-		Count:        len(cleaned),
-		PendingCount: pendingN,
-	}, nil
+	return protocol.ImportResponse{BaseID: baseID, Count: len(cleaned), PendingCount: pendingN}, nil
 }
 
-func (s *Service) napPromptOnly(ctx context.Context, ns string) (protocol.NapResponse, error) {
-	var resp protocol.NapResponse
+func (s *Service) readNS(ctx context.Context, rawNS string, fn func(string, ReadView) error) error {
+	ns, err := ValidateNamespace(rawNS)
+	if err != nil {
+		return err
+	}
 
-	err := s.store.ReadTx(ctx, ns, func(view ReadView) error {
+	return s.store.ReadTx(ctx, ns, func(view ReadView) error {
 		if !view.Exists() {
-			return missingNamespaceErr(ns)
+			return NewHintError(ErrNotFound, protocol.HintInit, "", "No memory at %s.", ns)
 		}
-
-		cfg, err := view.Config()
-		if err != nil {
-			return err
-		}
-
-		total, err := view.LogLen()
-		if err != nil {
-			return err
-		}
-
-		counts, err := view.TreeCounts()
-		if err != nil {
-			return err
-		}
-
-		nap, err := buildNextNap(view, cfg, counts, total)
-		if err != nil {
-			return err
-		}
-
-		if nap == nil {
-			resp = protocol.NapResponse{Status: protocol.NapStatusNothingPending}
-			return nil
-		}
-
-		resp = protocol.NapResponse{
-			Status:  protocol.NapStatusPrompt,
-			NextNap: nap,
-		}
-		return nil
+		return fn(ns, view)
 	})
-
-	return resp, err
 }
 
-func (s *Service) readNextNap(ctx context.Context, ns string, total int) (*protocol.NapPrompt, error) {
-	var nap *protocol.NapPrompt
+func (s *Service) readConfig(ctx context.Context, rawNS string) (string, Config, error) {
+	var ns string
+	var cfg Config
+	err := s.readNS(ctx, rawNS, func(validNS string, view ReadView) error {
+		ns = validNS
+		var readErr error
+		cfg, readErr = view.Config()
+		return readErr
+	})
+	return ns, cfg, err
+}
 
+func (s *Service) nextNapAt(ctx context.Context, ns string, total int) (*protocol.NapPrompt, error) {
+	var nap *protocol.NapPrompt
 	err := s.store.ReadTx(ctx, ns, func(view ReadView) error {
 		cfg, err := view.Config()
 		if err != nil {
 			return err
 		}
-
-		counts, err := view.TreeCounts()
-		if err != nil {
-			return err
-		}
-
-		nap, err = buildNextNap(view, cfg, counts, total)
+		nap, err = readNextNap(view, cfg, total)
 		return err
 	})
-
 	return nap, err
+}
+
+func readMeta(view ReadView) (Config, int, error) {
+	cfg, err := view.Config()
+	if err != nil {
+		return Config{}, 0, err
+	}
+	total, err := view.LogLen()
+	return cfg, total, err
+}
+
+func resolveSnapshot(snapT *int, now int) (int, error) {
+	if snapT == nil {
+		return now, nil
+	}
+	if *snapT < 0 {
+		return 0, newErr(ErrInvalid, "T must be non-negative.")
+	}
+	if *snapT > now {
+		return 0, NewHintError(
+			ErrInvalid,
+			protocol.HintWake,
+			"",
+			"T=%d, but the log holds %s.",
+			*snapT,
+			protocol.Plural(now, "memory"),
+		)
+	}
+	return *snapT, nil
 }
 
 func buildWakeLines(view ReadView, cfg Config, total int) ([]string, *Block, error) {
@@ -686,11 +570,11 @@ func buildWakeLines(view ReadView, cfg Config, total int) ([]string, *Block, err
 
 	for _, b := range blocks {
 		if b.Size() == 1 {
-			entry, err := view.LogGet(b.Lo)
+			e, err := view.LogGet(b.Lo)
 			if err != nil {
 				return nil, nil, err
 			}
-			lines = append(lines, formatEntry(entry))
+			lines = append(lines, fmt.Sprintf("#%d %s %s", e.ID, e.Date, e.Text))
 			continue
 		}
 
@@ -698,7 +582,6 @@ func buildWakeLines(view ReadView, cfg Config, total int) ([]string, *Block, err
 		if err != nil {
 			return nil, nil, err
 		}
-
 		if !ok || strings.TrimSpace(summary) == "" {
 			missing := b
 			return nil, &missing, nil
@@ -710,6 +593,43 @@ func buildWakeLines(view ReadView, cfg Config, total int) ([]string, *Block, err
 	return lines, nil, nil
 }
 
+func buildWakeNeedsNap(view ReadView, cfg Config, total int, missing Block) (protocol.WakeResponse, error) {
+	counts, err := view.TreeCounts()
+	if err != nil {
+		return protocol.WakeResponse{}, err
+	}
+
+	nap, err := buildNextNap(view, cfg, counts, total)
+	if err != nil {
+		return protocol.WakeResponse{}, err
+	}
+	if nap == nil {
+		return protocol.WakeResponse{}, NewHintError(
+			ErrCorrupt,
+			protocol.HintForget,
+			missing.String(),
+			"The summary of #%s is blank.",
+			missing.String(),
+		)
+	}
+
+	return protocol.WakeResponse{
+		Status:       protocol.WakeStatusNeedsNap,
+		Total:        total,
+		MissingBlock: missing.String(),
+		PendingCount: PendingCount(counts, total),
+		NextNap:      nap,
+	}, nil
+}
+
+func readNextNap(view ReadView, cfg Config, total int) (*protocol.NapPrompt, error) {
+	counts, err := view.TreeCounts()
+	if err != nil {
+		return nil, err
+	}
+	return buildNextNap(view, cfg, counts, total)
+}
+
 func buildNextNap(view ReadView, cfg Config, counts map[int]int, total int) (*protocol.NapPrompt, error) {
 	todo := Pending(counts, total, 1)
 	if len(todo) == 0 {
@@ -717,12 +637,10 @@ func buildNextNap(view ReadView, cfg Config, counts map[int]int, total int) (*pr
 	}
 
 	blk := todo[0]
-	remaining := PendingCount(counts, total) - 1
-
 	prompt := &protocol.NapPrompt{
 		BlockID:   blk.String(),
 		MaxBytes:  cfg.EntryChars,
-		Remaining: remaining,
+		Remaining: PendingCount(counts, total) - 1,
 	}
 
 	if blk.Size() <= RawMax {
@@ -735,33 +653,25 @@ func buildNextNap(view ReadView, cfg Config, counts map[int]int, total int) (*pr
 	}
 
 	mid := (blk.Lo + blk.Hi) / 2
-	children := [2]Block{{Lo: blk.Lo, Hi: mid}, {Lo: mid, Hi: blk.Hi}}
 	halves := make([]protocol.SummaryLine, 0, 2)
 
-	for _, child := range children {
+	for _, child := range [2]Block{{blk.Lo, mid}, {mid, blk.Hi}} {
 		summary, ok, err := view.TreeGet(child)
 		if err != nil {
 			return nil, err
 		}
-
 		if !ok || strings.TrimSpace(summary) == "" {
-			return nil, newErr(ErrCorrupt, "The summary of #%s is blank.", child.String())
+			return nil, NewHintError(
+				ErrCorrupt,
+				protocol.HintForget,
+				child.String(),
+				"The summary of #%s is blank.",
+				child.String(),
+			)
 		}
-
-		halves = append(halves, protocol.SummaryLine{
-			BlockID: child.String(),
-			Text:    summary,
-		})
+		halves = append(halves, protocol.SummaryLine{BlockID: child.String(), Text: summary})
 	}
 
 	prompt.Halves = halves
 	return prompt, nil
-}
-
-func formatEntry(e protocol.Entry) string {
-	return fmt.Sprintf("#%d %s %s", e.ID, e.Date, e.Text)
-}
-
-func missingNamespaceErr(ns string) *Error {
-	return newErr(ErrNotFound, "No memory at %s.", ns)
 }

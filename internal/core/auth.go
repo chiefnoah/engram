@@ -25,6 +25,64 @@ type Authorizer struct {
 	rules []TokenRule
 }
 
+// ValidateNamespace checks that raw is a canonical POSIX-like namespace path.
+// Valid examples: "/default", "/personal/main", "/org/team/bot-1".
+func ValidateNamespace(raw string) (string, error) {
+	if raw == "" {
+		return "", newErr(ErrInvalid, "Namespace is required.")
+	}
+	if len(raw) > MaxNamespaceLen {
+		return "", newErr(ErrInvalid, "Namespace exceeds %d bytes.", MaxNamespaceLen)
+	}
+	if raw[0] != '/' {
+		return "", newErr(ErrInvalid, "Namespace must start with '/'.")
+	}
+	if raw == "/" {
+		return "", newErr(ErrInvalid, "Namespace must contain at least one path segment.")
+	}
+	if strings.HasSuffix(raw, "/") {
+		return "", newErr(ErrInvalid, "Namespace must not end with '/'.")
+	}
+
+	for _, seg := range strings.Split(raw[1:], "/") {
+		if !isValidSegment(seg) {
+			return "", newErr(ErrInvalid, "Invalid namespace segment '%s'.", seg)
+		}
+	}
+
+	return raw, nil
+}
+
+// ValidatePrefix checks a token authorization prefix such as "/" or "/work".
+func ValidatePrefix(raw string) (string, error) {
+	if raw == "/" {
+		return "/", nil
+	}
+	return ValidateNamespace(strings.TrimSuffix(raw, "/"))
+}
+
+// MatchPrefix reports whether namespace ns falls under prefix on a segment boundary.
+func MatchPrefix(ns, prefix string) bool {
+	return prefix == "/" || ns == prefix || strings.HasPrefix(ns, prefix+"/")
+}
+
+func isValidSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
 // NewAuthorizer builds an Authorizer from non-empty validated rules.
 func NewAuthorizer(rules []TokenRule) (*Authorizer, error) {
 	if len(rules) == 0 {
@@ -32,44 +90,43 @@ func NewAuthorizer(rules []TokenRule) (*Authorizer, error) {
 	}
 
 	merged := make([]TokenRule, 0, len(rules))
-	indexBySecret := make(map[string]int, len(rules))
+	bySecret := make(map[string]int, len(rules))
 
 	for _, r := range rules {
 		if r.secret == "" {
 			return nil, newErr(ErrInvalid, "Token secret must not be empty.")
 		}
-
 		if len(r.prefixes) == 0 {
 			return nil, newErr(ErrInvalid, "Token must grant at least one namespace prefix.")
 		}
 
-		if idx, exists := indexBySecret[r.secret]; exists {
+		if idx, exists := bySecret[r.secret]; exists {
 			merged[idx].prefixes = append(merged[idx].prefixes, r.prefixes...)
 			continue
 		}
 
-		indexBySecret[r.secret] = len(merged)
-		copied := append([]string(nil), r.prefixes...)
-		merged = append(merged, TokenRule{secret: r.secret, prefixes: copied})
+		bySecret[r.secret] = len(merged)
+		merged = append(merged, TokenRule{
+			secret:   r.secret,
+			prefixes: append([]string(nil), r.prefixes...),
+		})
 	}
 
 	return &Authorizer{rules: merged}, nil
 }
 
-// ParseTokenSpec parses token rules separated by newlines or semicolons.
+// ParseTokenSpec parses rules separated by newlines or semicolons.
 // Each rule has form "<secret>" (grants "/") or "<secret>:<prefix1>,<prefix2>".
 func ParseTokenSpec(spec string) ([]TokenRule, error) {
 	var rules []TokenRule
 
-	lines := strings.Split(spec, "\n")
-	for lineNum, rawLine := range lines {
+	for lineNum, rawLine := range strings.Split(spec, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		entries := strings.Split(line, ";")
-		for _, rawEntry := range entries {
+		for _, rawEntry := range strings.Split(line, ";") {
 			entry := strings.TrimSpace(rawEntry)
 			if entry == "" {
 				continue
@@ -79,7 +136,6 @@ func ParseTokenSpec(spec string) ([]TokenRule, error) {
 			if err != nil {
 				return nil, err
 			}
-
 			rules = append(rules, rule)
 		}
 	}
@@ -98,10 +154,8 @@ func parseOneTokenRule(entry string, lineNum int) (TokenRule, error) {
 		return TokenRule{secret: secret, prefixes: []string{"/"}}, nil
 	}
 
-	rawPrefixes := strings.Split(rest, ",")
-	prefixes := make([]string, 0, len(rawPrefixes))
-
-	for _, rawPrefix := range rawPrefixes {
+	var prefixes []string
+	for _, rawPrefix := range strings.Split(rest, ",") {
 		p := strings.TrimSpace(rawPrefix)
 		if p == "" {
 			return TokenRule{}, newErr(ErrInvalid, "Token rule on line %d has an empty prefix.", lineNum)
@@ -111,7 +165,6 @@ func parseOneTokenRule(entry string, lineNum int) (TokenRule, error) {
 		if err != nil {
 			return TokenRule{}, newErr(ErrInvalid, "Token rule on line %d: %s", lineNum, err.Error())
 		}
-
 		prefixes = append(prefixes, norm)
 	}
 
@@ -127,7 +180,7 @@ func (a *Authorizer) Authorize(token, namespace string) AuthStatus {
 	tokenBytes := []byte(token)
 	matchedIdx := -1
 
-	// Scan all rules without early return to avoid timing differences across rule positions.
+	// Scan every rule without early exit to prevent rule-position timing leaks.
 	for i := range a.rules {
 		if subtle.ConstantTimeCompare(tokenBytes, []byte(a.rules[i].secret)) == 1 {
 			matchedIdx = i

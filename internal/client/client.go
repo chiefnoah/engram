@@ -38,11 +38,13 @@ type Options struct {
 	HTTPClient *http.Client
 }
 
-// APIError represents an error returned by the engramd HTTP API.
+// APIError represents a structured error returned by engramd.
 type APIError struct {
 	StatusCode int
 	Code       protocol.ErrorCode
 	Message    string
+	Hint       protocol.ErrorHint
+	HintArg    string
 }
 
 // Error returns the human-readable API error message.
@@ -62,7 +64,6 @@ func New(opts Options) (*Client, error) {
 	if strings.TrimSpace(opts.BaseURL) == "" {
 		return nil, errors.New("ENGRAM_URL is required")
 	}
-
 	if strings.TrimSpace(opts.Token) == "" {
 		return nil, errors.New("ENGRAM_TOKEN is required")
 	}
@@ -76,7 +77,6 @@ func New(opts Options) (*Client, error) {
 	if mode == 0 {
 		mode = TLSStrict
 	}
-
 	if err := validateScheme(parsed, mode); err != nil {
 		return nil, err
 	}
@@ -86,86 +86,60 @@ func New(opts Options) (*Client, error) {
 		httpClient = defaultHTTPClient()
 	}
 
-	base := strings.TrimRight(parsed.String(), "/")
 	return &Client{
-		baseURL: base,
+		baseURL: strings.TrimRight(parsed.String(), "/"),
 		token:   opts.Token,
 		http:    httpClient,
 	}, nil
 }
 
-// Init creates or inspects a namespace.
 func (c *Client) Init(ctx context.Context, req protocol.InitRequest) (protocol.InitResponse, error) {
-	var resp protocol.InitResponse
-	err := c.post(ctx, protocol.PathInit, req, &resp)
-	return resp, err
+	return call[protocol.InitResponse](ctx, c, protocol.PathInit, req)
 }
 
-// Wake reads one paginated slice of a namespace's memory context.
 func (c *Client) Wake(ctx context.Context, req protocol.WakeRequest) (protocol.WakeResponse, error) {
-	var resp protocol.WakeResponse
-	err := c.post(ctx, protocol.PathWake, req, &resp)
-	return resp, err
+	return call[protocol.WakeResponse](ctx, c, protocol.PathWake, req)
 }
 
-// Note appends one memory line to a namespace.
 func (c *Client) Note(ctx context.Context, req protocol.NoteRequest) (protocol.NoteResponse, error) {
-	var resp protocol.NoteResponse
-	err := c.post(ctx, protocol.PathNote, req, &resp)
-	return resp, err
+	return call[protocol.NoteResponse](ctx, c, protocol.PathNote, req)
 }
 
-// Nap fetches the next pending compression or submits one summary.
 func (c *Client) Nap(ctx context.Context, req protocol.NapRequest) (protocol.NapResponse, error) {
-	var resp protocol.NapResponse
-	err := c.post(ctx, protocol.PathNap, req, &resp)
-	return resp, err
+	return call[protocol.NapResponse](ctx, c, protocol.PathNap, req)
 }
 
-// Recall searches every memory in a namespace by regex.
 func (c *Client) Recall(ctx context.Context, req protocol.RecallRequest) (protocol.RecallResponse, error) {
-	var resp protocol.RecallResponse
-	err := c.post(ctx, protocol.PathRecall, req, &resp)
-	return resp, err
+	return call[protocol.RecallResponse](ctx, c, protocol.PathRecall, req)
 }
 
-// Zoom opens one tree block into its child halves.
 func (c *Client) Zoom(ctx context.Context, req protocol.ZoomRequest) (protocol.ZoomResponse, error) {
-	var resp protocol.ZoomResponse
-	err := c.post(ctx, protocol.PathZoom, req, &resp)
-	return resp, err
+	return call[protocol.ZoomResponse](ctx, c, protocol.PathZoom, req)
 }
 
-// Forget drops a summary block and every dependent ancestor.
 func (c *Client) Forget(ctx context.Context, req protocol.ForgetRequest) (protocol.ForgetResponse, error) {
-	var resp protocol.ForgetResponse
-	err := c.post(ctx, protocol.PathForget, req, &resp)
-	return resp, err
+	return call[protocol.ForgetResponse](ctx, c, protocol.PathForget, req)
 }
 
-// Config reads or updates namespace knobs.
 func (c *Client) Config(ctx context.Context, req protocol.ConfigRequest) (protocol.ConfigResponse, error) {
-	var resp protocol.ConfigResponse
-	err := c.post(ctx, protocol.PathConfig, req, &resp)
-	return resp, err
+	return call[protocol.ConfigResponse](ctx, c, protocol.PathConfig, req)
 }
 
-// Import appends a dated batch of historical memories.
 func (c *Client) Import(ctx context.Context, req protocol.ImportRequest) (protocol.ImportResponse, error) {
-	var resp protocol.ImportResponse
-	err := c.post(ctx, protocol.PathImport, req, &resp)
-	return resp, err
+	return call[protocol.ImportResponse](ctx, c, protocol.PathImport, req)
 }
 
-func (c *Client) post(ctx context.Context, path string, reqBody any, respBody any) error {
+func call[Resp any](ctx context.Context, c *Client, path string, reqBody any) (Resp, error) {
+	var out Resp
+
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		return fmt.Errorf("encode request: %w", err)
+		return out, fmt.Errorf("encode request: %w", err)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return out, fmt.Errorf("build request: %w", err)
 	}
 
 	httpReq.Header.Set(protocol.HeaderContentType, protocol.ContentTypeJSON)
@@ -173,28 +147,27 @@ func (c *Client) post(ctx context.Context, path string, reqBody any, respBody an
 
 	httpResp, err := c.http.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return out, fmt.Errorf("request failed: %w", err)
 	}
 	defer httpResp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes+1))
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return out, fmt.Errorf("read response: %w", err)
 	}
-
 	if len(raw) > maxResponseBytes {
-		return errors.New("server response exceeds size limit")
+		return out, errors.New("server response exceeds size limit")
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		return parseAPIError(httpResp.StatusCode, raw)
+		return out, parseAPIError(httpResp.StatusCode, raw)
 	}
 
-	if err := json.Unmarshal(raw, respBody); err != nil {
-		return fmt.Errorf("decode response: %w", err)
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return out, fmt.Errorf("decode response: %w", err)
 	}
 
-	return nil
+	return out, nil
 }
 
 func parseAPIError(status int, body []byte) error {
@@ -204,6 +177,8 @@ func parseAPIError(status int, body []byte) error {
 			StatusCode: status,
 			Code:       errResp.Code,
 			Message:    errResp.Message,
+			Hint:       errResp.Hint,
+			HintArg:    errResp.HintArg,
 		}
 	}
 
@@ -232,7 +207,6 @@ func isLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}
-
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
@@ -241,9 +215,7 @@ func defaultHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: defaultTimeout,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse

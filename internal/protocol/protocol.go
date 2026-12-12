@@ -1,6 +1,14 @@
 package protocol
 
-// Wire constants for HTTP JSON requests and responses.
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Wire and shared domain constants.
 const (
 	ContentTypeJSON     = "application/json"
 	HeaderAuthorization = "Authorization"
@@ -17,6 +25,16 @@ const (
 	PathForget  = "/v1/forget"
 	PathConfig  = "/v1/config"
 	PathImport  = "/v1/import"
+
+	DefaultNamespace = "/default"
+	DateLayout       = "2006-01-02"
+	DateLen          = 10
+	MaxEntryChars    = 280
+
+	KnobWakeLines  = "WAKE_LINES"
+	KnobEntryChars = "ENTRY_CHARS"
+	KnobPartChars  = "PART_CHARS"
+	KnobPartLines  = "PART_LINES"
 )
 
 // ErrorCode classifies structured API error responses.
@@ -30,6 +48,17 @@ const (
 	ErrConflict        ErrorCode = "conflict"
 	ErrPayloadTooLarge ErrorCode = "payload_too_large"
 	ErrInternal        ErrorCode = "internal"
+)
+
+// ErrorHint guides the CLI to append an actionable recovery command.
+type ErrorHint string
+
+const (
+	HintNone   ErrorHint = ""
+	HintInit   ErrorHint = "init"
+	HintWake   ErrorHint = "wake"
+	HintNap    ErrorHint = "nap"
+	HintForget ErrorHint = "forget"
 )
 
 // WakeStatus describes the outcome of a wake call.
@@ -55,6 +84,8 @@ const (
 type ErrorResponse struct {
 	Code    ErrorCode `json:"code"`
 	Message string    `json:"message"`
+	Hint    ErrorHint `json:"hint,omitempty"`
+	HintArg string    `json:"hint_arg,omitempty"`
 }
 
 // HealthResponse reports server liveness on GET /healthz.
@@ -77,11 +108,11 @@ type SummaryLine struct {
 
 // NapPrompt contains the next pending merge prompt for the agent.
 type NapPrompt struct {
-	BlockID    string        `json:"block_id"`
-	MaxBytes   int           `json:"max_bytes"`
-	Entries    []Entry       `json:"entries,omitempty"`
-	Halves     []SummaryLine `json:"halves,omitempty"`
-	Remaining  int           `json:"remaining"`
+	BlockID   string        `json:"block_id"`
+	MaxBytes  int           `json:"max_bytes"`
+	Entries   []Entry       `json:"entries,omitempty"`
+	Halves    []SummaryLine `json:"halves,omitempty"`
+	Remaining int           `json:"remaining"`
 }
 
 // KnobView describes one namespace configuration knob.
@@ -108,12 +139,10 @@ type ZoomHalf struct {
 	Compressed bool   `json:"compressed,omitempty"`
 }
 
-// InitRequest creates or inspects a namespace.
 type InitRequest struct {
 	Namespace string `json:"namespace"`
 }
 
-// InitResponse returns namespace creation state and active knobs.
 type InitResponse struct {
 	Namespace   string     `json:"namespace"`
 	Created     bool       `json:"created"`
@@ -122,14 +151,12 @@ type InitResponse struct {
 	Knobs       []KnobView `json:"knobs"`
 }
 
-// WakeRequest requests one paginated slice of the memory context.
 type WakeRequest struct {
 	Namespace string `json:"namespace"`
 	Part      int    `json:"part"`
 	SnapshotT *int   `json:"snapshot_t,omitempty"`
 }
 
-// WakeResponse returns rendered wake lines or a blocking nap prompt.
 type WakeResponse struct {
 	Status       WakeStatus `json:"status"`
 	Total        int        `json:"total"`
@@ -141,90 +168,144 @@ type WakeResponse struct {
 	NextNap      *NapPrompt `json:"next_nap,omitempty"`
 }
 
-// NoteRequest appends one memory line to a namespace.
 type NoteRequest struct {
 	Namespace string `json:"namespace"`
 	Text      string `json:"text"`
 	Date      string `json:"date,omitempty"`
 }
 
-// NoteResponse returns the assigned memory ID and optional nap prompt.
 type NoteResponse struct {
 	ID      int        `json:"id"`
 	NextNap *NapPrompt `json:"next_nap,omitempty"`
 }
 
-// NapRequest inspects or submits one pending tree compression.
 type NapRequest struct {
 	Namespace string `json:"namespace"`
 	BlockID   string `json:"block_id,omitempty"`
 	Summary   string `json:"summary,omitempty"`
 }
 
-// NapResponse returns the submission result and optional next nap prompt.
 type NapResponse struct {
 	Status  NapStatus  `json:"status"`
 	BlockID string     `json:"block_id,omitempty"`
 	NextNap *NapPrompt `json:"next_nap,omitempty"`
 }
 
-// RecallRequest searches every memory in a namespace by regex.
 type RecallRequest struct {
 	Namespace string `json:"namespace"`
 	Pattern   string `json:"pattern"`
 }
 
-// RecallResponse returns the newest matching memory lines within the byte cap.
 type RecallResponse struct {
 	Matches   []string `json:"matches,omitempty"`
 	TotalHits int      `json:"total_hits"`
 	Truncated bool     `json:"truncated"`
 }
 
-// ZoomRequest opens one tree block into its two halves.
 type ZoomRequest struct {
 	Namespace string `json:"namespace"`
 	BlockID   string `json:"block_id"`
 }
 
-// ZoomResponse returns one or two child halves of a tree block.
 type ZoomResponse struct {
 	Halves []ZoomHalf `json:"halves"`
 }
 
-// ForgetRequest deletes a summary block and every dependent ancestor.
 type ForgetRequest struct {
 	Namespace string `json:"namespace"`
 	BlockID   string `json:"block_id"`
 }
 
-// ForgetResponse reports how many summaries the server removed.
 type ForgetResponse struct {
 	DroppedCount int    `json:"dropped_count"`
 	FirstBlock   string `json:"first_block"`
 }
 
-// ConfigRequest reads or updates namespace knobs.
-// A nil map value clears the override and restores the default.
 type ConfigRequest struct {
 	Namespace string          `json:"namespace"`
 	Updates   map[string]*int `json:"updates,omitempty"`
 }
 
-// ConfigResponse returns the effective knob table for the namespace.
 type ConfigResponse struct {
 	Knobs []KnobView `json:"knobs"`
 }
 
-// ImportRequest appends a dated batch of historical memories.
 type ImportRequest struct {
 	Namespace string       `json:"namespace"`
 	Items     []ImportItem `json:"items"`
 }
 
-// ImportResponse reports the imported ID range and pending merge count.
 type ImportResponse struct {
 	BaseID       int `json:"base_id"`
 	Count        int `json:"count"`
 	PendingCount int `json:"pending_count"`
+}
+
+// IsValidKnob reports whether name is a supported namespace knob.
+func IsValidKnob(name string) bool {
+	switch name {
+	case KnobWakeLines, KnobEntryChars, KnobPartChars, KnobPartLines:
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseUint parses a base-10 non-negative ASCII integer.
+func ParseUint(raw string) (int, error) {
+	if raw == "" {
+		return 0, errors.New("empty integer")
+	}
+
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, errors.New("non-digit")
+		}
+	}
+
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, errors.New("out of range")
+	}
+
+	return v, nil
+}
+
+// ValidateDate verifies strict YYYY-MM-DD syntax and a real calendar date.
+func ValidateDate(raw string) error {
+	if len(raw) != DateLen || raw[4] != '-' || raw[7] != '-' {
+		return fmt.Errorf("%s is not a valid YYYY-MM-DD date", raw)
+	}
+
+	for i, ch := range raw {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return fmt.Errorf("%s is not a valid YYYY-MM-DD date", raw)
+		}
+	}
+
+	if _, err := time.Parse(DateLayout, raw); err != nil {
+		return fmt.Errorf("%s is not a real date", raw)
+	}
+
+	return nil
+}
+
+// Plural formats an English singular or plural noun phrase.
+func Plural(n int, word string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 %s", word)
+	}
+
+	if strings.HasSuffix(word, "y") {
+		return fmt.Sprintf("%d %sies", n, word[:len(word)-1])
+	}
+
+	if strings.HasSuffix(word, "s") || strings.HasSuffix(word, "h") || strings.HasSuffix(word, "x") {
+		return fmt.Sprintf("%d %ses", n, word)
+	}
+
+	return fmt.Sprintf("%d %ss", n, word)
 }
