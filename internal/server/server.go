@@ -104,6 +104,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc(protocol.PathForget, makeRPC(s, s.maxBodyBytes, func(req protocol.ForgetRequest) string { return req.Namespace }, s.svc.Forget))
 	s.mux.HandleFunc(protocol.PathConfig, makeRPC(s, s.maxBodyBytes, func(req protocol.ConfigRequest) string { return req.Namespace }, s.svc.Config))
 	s.mux.HandleFunc(protocol.PathImport, makeRPC(s, s.maxImportBytes, func(req protocol.ImportRequest) string { return req.Namespace }, s.svc.Import))
+	s.mux.HandleFunc(protocol.PathList, s.handleList)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +114,37 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: healthStatusOK})
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	var req protocol.ListRequest
+	prefixes, ok := s.preparePost(w, r, s.maxBodyBytes, &req)
+	if !ok {
+		return
+	}
+
+	prefix := "/"
+	if req.Prefix != "" {
+		var err error
+		prefix, err = core.ValidatePrefix(req.Prefix)
+		if err != nil {
+			handleDomainErr(w, err)
+			return
+		}
+	}
+
+	if !core.CanListPrefix(prefixes, prefix) {
+		writeErr(w, http.StatusForbidden, protocol.ErrForbidden, "Token cannot access prefix %s.", prefix)
+		return
+	}
+
+	resp, err := s.svc.List(r.Context(), req, prefixes)
+	if err != nil {
+		handleDomainErr(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) preparePost(w http.ResponseWriter, r *http.Request, limit int64, dst any) ([]string, bool) {

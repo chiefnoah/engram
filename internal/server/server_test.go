@@ -404,6 +404,80 @@ func TestSyntheticLifeAndDohertyLatency(t *testing.T) {
 		_, err := api.Config(ctx, protocol.ConfigRequest{Namespace: ns})
 		return err
 	})
+	assertUnderDoherty(t, "ls", func() error {
+		_, err := api.List(ctx, protocol.ListRequest{})
+		return err
+	})
+}
+
+func TestListNamespacesAuthAndScoping(t *testing.T) {
+	ts, _ := newTestServer(t, "admin-tok\nwork-tok:/work\nbot-tok:/work/bot\n", serverPlainHTTP)
+	ctx := context.Background()
+
+	admin := newClient(t, ts, "admin-tok")
+	for _, ns := range []string{"/personal/main", "/work", "/work/bot", "/work/bot/sub", "/work/other", "/worker"} {
+		if _, err := admin.Init(ctx, protocol.InitRequest{Namespace: ns}); err != nil {
+			t.Fatalf("init %s: %v", ns, err)
+		}
+	}
+
+	// Unauthenticated /v1/ls with malformed JSON returns 401 before body decode.
+	unauthReq, err := http.NewRequest(http.MethodPost, ts.URL+protocol.PathList, bytes.NewBufferString("{bad"))
+	if err != nil {
+		t.Fatalf("new unauth ls request: %v", err)
+	}
+	unauthResp, err := ts.Client().Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth ls request failed: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth ls status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Admin lists all namespaces sorted.
+	all, err := admin.List(ctx, protocol.ListRequest{})
+	if err != nil || len(all.Namespaces) != 6 {
+		t.Fatalf("admin ls / = (%+v, %v)", all, err)
+	}
+
+	// Empty subtree returns 200 OK with no namespaces.
+	none, err := admin.List(ctx, protocol.ListRequest{Prefix: "/missing"})
+	if err != nil || len(none.Namespaces) != 0 {
+		t.Fatalf("admin ls /missing = (%+v, %v)", none, err)
+	}
+
+	// Scoped token sees only namespaces inside its prefix when it queries /.
+	work := newClient(t, ts, "work-tok")
+	workAll, err := work.List(ctx, protocol.ListRequest{})
+	if err != nil || fmt.Sprint(workAll.Namespaces) != "[/work /work/bot /work/bot/sub /work/other]" {
+		t.Fatalf("work ls / = (%+v, %v)", workAll, err)
+	}
+
+	// Child-scoped token sees only its own subtree under a parent prefix.
+	bot := newClient(t, ts, "bot-tok")
+	botParent, err := bot.List(ctx, protocol.ListRequest{Prefix: "/work/"})
+	if err != nil || fmt.Sprint(botParent.Namespaces) != "[/work/bot /work/bot/sub]" {
+		t.Fatalf("bot ls /work/ = (%+v, %v)", botParent, err)
+	}
+
+	// Disjoint prefix returns 403 Forbidden.
+	for _, denied := range []string{"/personal", "/worker"} {
+		_, err := work.List(ctx, protocol.ListRequest{Prefix: denied})
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for ls %s, got %v", denied, err)
+		}
+	}
+
+	// Invalid prefix returns 400 Bad Request.
+	for _, bad := range []string{"no-slash", "//", "/work//sub"} {
+		_, err := admin.List(ctx, protocol.ListRequest{Prefix: bad})
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for ls %q, got %v", bad, err)
+		}
+	}
 }
 
 func TestConcurrentHTTPNotes(t *testing.T) {

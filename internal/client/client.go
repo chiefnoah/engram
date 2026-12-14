@@ -129,6 +129,10 @@ func (c *Client) Import(ctx context.Context, req protocol.ImportRequest) (protoc
 	return call[protocol.ImportResponse](ctx, c, protocol.PathImport, req)
 }
 
+func (c *Client) List(ctx context.Context, req protocol.ListRequest) (protocol.ListResponse, error) {
+	return call[protocol.ListResponse](ctx, c, protocol.PathList, req)
+}
+
 func call[Resp any](ctx context.Context, c *Client, path string, reqBody any) (Resp, error) {
 	var out Resp
 
