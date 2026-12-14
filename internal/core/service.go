@@ -529,6 +529,20 @@ func (s *Service) List(
 	return protocol.ListResponse{Namespaces: out}, nil
 }
 
+// Delete removes one namespace and all of its memories, summaries, and configuration.
+func (s *Service) Delete(ctx context.Context, req protocol.DeleteRequest) (protocol.DeleteResponse, error) {
+	ns, err := ValidateNamespace(req.Namespace)
+	if err != nil {
+		return protocol.DeleteResponse{}, err
+	}
+
+	if err := s.store.DeleteNamespace(ctx, ns); err != nil {
+		return protocol.DeleteResponse{}, err
+	}
+
+	return protocol.DeleteResponse{Namespace: ns}, nil
+}
+
 func (s *Service) readNS(ctx context.Context, rawNS string, fn func(string, ReadView) error) error {
 	ns, err := ValidateNamespace(rawNS)
 	if err != nil {

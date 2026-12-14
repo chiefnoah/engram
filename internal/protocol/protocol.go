@@ -26,6 +26,7 @@ const (
 	PathConfig  = "/v1/config"
 	PathImport  = "/v1/import"
 	PathList    = "/v1/ls"
+	PathDelete  = "/v1/rm"
 
 	DefaultNamespace = "/default"
 	DateLayout       = "2006-01-02"
@@ -248,6 +249,14 @@ type ListRequest struct {
 
 type ListResponse struct {
 	Namespaces []string `json:"namespaces,omitempty"`
+}
+
+type DeleteRequest struct {
+	Namespace string `json:"namespace"`
+}
+
+type DeleteResponse struct {
+	Namespace string `json:"namespace"`
 }
 
 // IsValidKnob reports whether name is a supported namespace knob.
