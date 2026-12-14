@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -233,5 +234,112 @@ func TestCLIImportValidation(t *testing.T) {
 	code, out, errOut := runCLI(ts, env, "import", okPath)
 	if code != 0 || !strings.Contains(out, "Imported 2 memories, #0 to #1.") || !strings.Contains(out, "1 compression pending.") {
 		t.Fatalf("valid import = (%d, %q, %q)", code, out, errOut)
+	}
+}
+
+func TestCLIDeleteNamespace(t *testing.T) {
+	ts := setupServer(t)
+	env := map[string]string{
+		cli.EnvURL:       ts.URL,
+		cli.EnvToken:     "secret-tok",
+		cli.EnvNamespace: "/personal/keep",
+	}
+
+	for _, ns := range []string{"/personal/keep", "/personal/target", "/personal/target/child", "/personal/after"} {
+		if code, _, errOut := runCLI(ts, env, "-n", ns, "init"); code != 0 {
+			t.Fatalf("init %s failed: %s", ns, errOut)
+		}
+	}
+
+	// Global and subcommand help hide the confirmation flag.
+	code, out, errOut := runCLI(ts, env, "--help")
+	if code != 0 || !strings.Contains(out, "engram rm <namespace>") || strings.Contains(out+errOut, "--yes-really-delete") {
+		t.Fatalf("global help = (%d, %q, %q)", code, out, errOut)
+	}
+	for _, flagArg := range []string{"-h", "--help"} {
+		code, out, errOut = runCLI(ts, env, "rm", flagArg)
+		if code != 0 || !strings.Contains(out, "usage: engram rm <namespace>") || strings.Contains(out+errOut, "--yes-really-delete") {
+			t.Fatalf("rm %s = (%d, %q, %q)", flagArg, code, out, errOut)
+		}
+	}
+
+	// Invalid calls fail, keep ENGRAM_NAMESPACE intact, and hide the confirmation flag.
+	badArgs := [][]string{
+		{"rm"},
+		{"rm", "--yes-really-delete"},
+		{"rm", "/personal/target", "/personal/after"},
+		{"rm", "--force", "/personal/target"},
+		{"rm", "--", "--yes-really-delete"},
+	}
+	for _, args := range badArgs {
+		code, out, errOut = runCLI(ts, env, args...)
+		if code != 1 {
+			t.Fatalf("args %v = (%d, %q, %q), want exit 1", args, code, out, errOut)
+		}
+		if args[len(args)-1] != "--yes-really-delete" && strings.Contains(out+errOut, "--yes-really-delete") {
+			t.Fatalf("args %v leaked hidden flag: out=%q err=%q", args, out, errOut)
+		}
+	}
+
+	// Unconfirmed rm prints the warning to stdout, hides the flag, and makes no HTTP call.
+	hits := 0
+	spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer spy.Close()
+
+	spyEnv := map[string]string{
+		cli.EnvURL:       spy.URL,
+		cli.EnvToken:     "secret-tok",
+		cli.EnvNamespace: "/personal/keep",
+	}
+	for _, args := range [][]string{
+		{"rm", "/personal/target"},
+		{"rm", "--yes-really-delete=false", "/personal/target"},
+	} {
+		code, out, errOut = runCLI(spy, spyEnv, args...)
+		if code != 1 || errOut != "" {
+			t.Fatalf("unconfirmed %v = (%d, %q, %q)", args, code, out, errOut)
+		}
+		if !strings.Contains(out, "This command did not delete /personal/target.") ||
+			!strings.Contains(out, "Make sure that you want to delete this namespace permanently.") ||
+			!strings.Contains(out, "Agents must never delete a namespace.") {
+			t.Fatalf("unconfirmed %v warning mismatch: %q", args, out)
+		}
+		if strings.Contains(out, "--yes-really-delete") {
+			t.Fatalf("unconfirmed %v leaked hidden flag: %q", args, out)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("unconfirmed rm sent %d HTTP requests, want 0", hits)
+	}
+
+	// Confirmed delete works with the hidden flag before or after the namespace.
+	code, out, errOut = runCLI(ts, env, "rm", "--yes-really-delete", "/personal/target")
+	if code != 0 || out != "Deleted /personal/target.\n" || errOut != "" {
+		t.Fatalf("confirmed rm before = (%d, %q, %q)", code, out, errOut)
+	}
+
+	code, out, errOut = runCLI(ts, env, "rm", "/personal/after", "--yes-really-delete")
+	if code != 0 || out != "Deleted /personal/after.\n" || errOut != "" {
+		t.Fatalf("confirmed rm after = (%d, %q, %q)", code, out, errOut)
+	}
+
+	// ENGRAM_NAMESPACE and child namespaces stay intact.
+	code, out, errOut = runCLI(ts, env, "ls")
+	if code != 0 || out != "/personal/keep\n/personal/target/child\n" {
+		t.Fatalf("ls after rm = (%d, %q, %q)", code, out, errOut)
+	}
+
+	// Missing namespace fails with no init hint. Forbidden namespace fails with 403.
+	code, _, errOut = runCLI(ts, env, "rm", "--yes-really-delete", "/personal/missing")
+	if code != 1 || !strings.Contains(errOut, "No namespace at /personal/missing.") || strings.Contains(errOut, "engram init") {
+		t.Fatalf("missing rm = (%d, %q)", code, errOut)
+	}
+
+	code, _, errOut = runCLI(ts, env, "rm", "--yes-really-delete", "/forbidden/ns")
+	if code != 1 || !strings.Contains(errOut, "Token cannot access namespace /forbidden/ns.") {
+		t.Fatalf("forbidden rm = (%d, %q)", code, errOut)
 	}
 }

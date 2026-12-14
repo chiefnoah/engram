@@ -51,6 +51,11 @@ Non-loopback hosts require `https://` unless you pass `--allow-insecure`.
 | `engram config [NAME=VALUE ...]` | Show or change namespace size knobs. Empty value resets the default. |
 | `engram import <file>` | Bulk-load dated memories (`YYYY-MM-DD <text>`). |
 | `engram ls [prefix]` | List namespaces under `prefix` (default `/`), one path per line. |
+| `engram rm <namespace>` | Delete one exact namespace permanently. Requires `--yes-really-delete`. |
+
+Without `--yes-really-delete`, `engram rm <namespace>` prints a warning to stdout and makes no change.
+Pass `--yes-really-delete` to remove one exact namespace and all of its memories, summaries, and configuration permanently.
+Agents must never delete a namespace.
 
 ## Namespaces and Tokens
 

@@ -24,6 +24,18 @@ const (
 	EnvAllowInsecure = "ENGRAM_ALLOW_INSECURE"
 )
 
+const flagConfirmDelete = "--yes-really-delete"
+
+var errDeleteUsage = errors.New("delete usage")
+
+type deleteAction int
+
+const (
+	deleteWarn deleteAction = iota + 1
+	deleteConfirm
+	deleteHelp
+)
+
 // RunConfig injects IO, environment lookup, and HTTP transport into CLI execution.
 type RunConfig struct {
 	Prog       string
@@ -123,6 +135,7 @@ var commands = map[string]func(*runner, context.Context, []string) int{
 	"config": (*runner).cmdConfig,
 	"import": (*runner).cmdImport,
 	"ls":     (*runner).cmdList,
+	"rm":     (*runner).cmdDelete,
 }
 
 func parseGlobalOpts(args []string, getenv func(string) string) (globalOpts, []string, bool, error) {
@@ -514,6 +527,76 @@ func (r *runner) cmdList(ctx context.Context, args []string) int {
 	return 0
 }
 
+func (r *runner) cmdDelete(ctx context.Context, args []string) int {
+	ns, action, err := parseDeleteArgs(args)
+	if err != nil {
+		if errors.Is(err, errDeleteUsage) {
+			return r.fail("usage: %s rm <namespace>", r.me)
+		}
+		return r.fail("%s\nusage: %s rm <namespace>", err.Error(), r.me)
+	}
+
+	if action == deleteHelp {
+		fmt.Fprintf(r.out, "usage: %s rm <namespace>\n", r.me)
+		return 0
+	}
+
+	if action != deleteConfirm {
+		fmt.Fprintf(
+			r.out,
+			"This command did not delete %s.\n"+
+				"Make sure that you want to delete this namespace permanently.\n"+
+				"This action removes all memories, summaries, and configuration in %s with no recovery.\n"+
+				"Agents must never delete a namespace.\n",
+			ns,
+			ns,
+		)
+		return 1
+	}
+
+	resp, err := r.api.Delete(ctx, protocol.DeleteRequest{Namespace: ns})
+	if err != nil {
+		return r.failAPI(err)
+	}
+
+	fmt.Fprintf(r.out, "Deleted %s.\n", resp.Namespace)
+	return 0
+}
+
+func parseDeleteArgs(args []string) (string, deleteAction, error) {
+	action := deleteWarn
+	endOfFlags := false
+	var positional []string
+
+	for _, arg := range args {
+		if endOfFlags {
+			positional = append(positional, arg)
+			continue
+		}
+
+		switch {
+		case arg == "--":
+			endOfFlags = true
+		case arg == "-h" || arg == "--help":
+			return "", deleteHelp, nil
+		case arg == flagConfirmDelete || arg == flagConfirmDelete+"=true":
+			action = deleteConfirm
+		case arg == flagConfirmDelete+"=false":
+			action = deleteWarn
+		case strings.HasPrefix(arg, "-") && arg != "-":
+			return "", deleteWarn, fmt.Errorf("unknown flag: %s", arg)
+		default:
+			positional = append(positional, arg)
+		}
+	}
+
+	if len(positional) != 1 || positional[0] == "" {
+		return "", deleteWarn, errDeleteUsage
+	}
+
+	return positional[0], action, nil
+}
+
 func (r *runner) formatNapPrompt(p *protocol.NapPrompt) string {
 	var bodyLines []string
 	if len(p.Entries) > 0 {
@@ -624,9 +707,10 @@ func usageText(me string) string {
   %s config [NAME=N]  show this namespace's sizes, or change one.
   %s import <file>    bulk-load dated memories (bootstrap only).
   %s ls [prefix]      list namespaces under prefix (default /).
+  %s rm <namespace>   delete a namespace permanently.
 
 Configure with ENGRAM_URL, ENGRAM_TOKEN (or ENGRAM_TOKEN_FILE), and ENGRAM_NAMESPACE.`,
-		me, me, me, me, me, me, me, me, me, me)
+		me, me, me, me, me, me, me, me, me, me, me)
 }
 
 func renderPromptTemplate(me, ns string, maxBytes int) string {
