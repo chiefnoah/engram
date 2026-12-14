@@ -496,6 +496,39 @@ func (s *Service) Import(ctx context.Context, req protocol.ImportRequest) (proto
 	return protocol.ImportResponse{BaseID: baseID, Count: len(cleaned), PendingCount: pendingN}, nil
 }
 
+// List returns sorted namespaces under req.Prefix that match allowedPrefixes.
+func (s *Service) List(
+	ctx context.Context,
+	req protocol.ListRequest,
+	allowedPrefixes []string,
+) (protocol.ListResponse, error) {
+	prefix := "/"
+	if req.Prefix != "" {
+		var err error
+		prefix, err = ValidatePrefix(req.Prefix)
+		if err != nil {
+			return protocol.ListResponse{}, err
+		}
+	}
+
+	all, err := s.store.ListNamespaces(ctx, prefix)
+	if err != nil {
+		return protocol.ListResponse{}, err
+	}
+
+	out := make([]string, 0, len(all))
+	for _, ns := range all {
+		if !MatchPrefix(ns, prefix) {
+			continue
+		}
+		if AllowsNamespace(allowedPrefixes, ns) {
+			out = append(out, ns)
+		}
+	}
+
+	return protocol.ListResponse{Namespaces: out}, nil
+}
+
 func (s *Service) readNS(ctx context.Context, rawNS string, fn func(string, ReadView) error) error {
 	ns, err := ValidateNamespace(rawNS)
 	if err != nil {

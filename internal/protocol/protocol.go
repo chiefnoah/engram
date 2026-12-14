@@ -25,6 +25,7 @@ const (
 	PathForget  = "/v1/forget"
 	PathConfig  = "/v1/config"
 	PathImport  = "/v1/import"
+	PathList    = "/v1/ls"
 
 	DefaultNamespace = "/default"
 	DateLayout       = "2006-01-02"
@@ -239,6 +240,14 @@ type ImportResponse struct {
 	BaseID       int `json:"base_id"`
 	Count        int `json:"count"`
 	PendingCount int `json:"pending_count"`
+}
+
+type ListRequest struct {
+	Prefix string `json:"prefix,omitempty"`
+}
+
+type ListResponse struct {
+	Namespaces []string `json:"namespaces,omitempty"`
 }
 
 // IsValidKnob reports whether name is a supported namespace knob.

@@ -215,6 +215,7 @@ type ReadView interface {
 // Store defines the persistence boundary implemented by the SQLite driver.
 type Store interface {
 	InitNamespace(ctx context.Context, ns string) (InitResult, error)
+	ListNamespaces(ctx context.Context, prefix string) ([]string, error)
 	ReadTx(ctx context.Context, ns string, fn func(ReadView) error) error
 	AppendMemories(ctx context.Context, ns string, items []protocol.ImportItem, mode DateCheckMode) (baseID int, total int, err error)
 	PutSummary(ctx context.Context, ns string, blk Block, summary string) (PutStatus, error)
