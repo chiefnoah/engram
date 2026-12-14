@@ -50,6 +50,7 @@ Non-loopback hosts require `https://` unless you pass `--allow-insecure`.
 | `engram forget <lo>-<hi>` | Drop a bad summary and all ancestors built from it. |
 | `engram config [NAME=VALUE ...]` | Show or change namespace size knobs. Empty value resets the default. |
 | `engram import <file>` | Bulk-load dated memories (`YYYY-MM-DD <text>`). |
+| `engram ls [prefix]` | List namespaces under `prefix` (default `/`), one path per line. |
 
 ## Namespaces and Tokens
 

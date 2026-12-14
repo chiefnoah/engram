@@ -143,6 +143,24 @@ func TestCLIFullWorkflow(t *testing.T) {
 		t.Fatalf("flag namespace override = (%d, %q, %q)", code, out, errOut)
 	}
 
+	// ls prints sorted accessible namespaces one per line, optionally under a prefix.
+	code, out, errOut = runCLI(ts, env, "ls")
+	if code != 0 || out != "/personal/agent\n/work/override\n" {
+		t.Fatalf("ls = (%d, %q, %q)", code, out, errOut)
+	}
+	code, out, errOut = runCLI(ts, env, "ls", "/work")
+	if code != 0 || out != "/work/override\n" {
+		t.Fatalf("ls /work = (%d, %q, %q)", code, out, errOut)
+	}
+	code, out, errOut = runCLI(ts, env, "ls", "/work/missing")
+	if code != 0 || out != "" {
+		t.Fatalf("ls /work/missing = (%d, %q, %q)", code, out, errOut)
+	}
+	code, _, errOut = runCLI(ts, env, "ls", "/work", "/extra")
+	if code != 1 || !strings.Contains(errOut, "usage: engram ls [prefix]") {
+		t.Fatalf("ls too many args = (%d, %q)", code, errOut)
+	}
+
 	code, _, errOut = runCLI(ts, env, "zoom", "1048576-2097151")
 	if code != 1 || !strings.Contains(errOut, "Run: engram wake") {
 		t.Fatalf("zoom beyond memory hint = (%d, %q)", code, errOut)

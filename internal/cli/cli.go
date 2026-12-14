@@ -122,6 +122,7 @@ var commands = map[string]func(*runner, context.Context, []string) int{
 	"forget": (*runner).cmdForget,
 	"config": (*runner).cmdConfig,
 	"import": (*runner).cmdImport,
+	"ls":     (*runner).cmdList,
 }
 
 func parseGlobalOpts(args []string, getenv func(string) string) (globalOpts, []string, bool, error) {
@@ -492,6 +493,27 @@ func (r *runner) cmdImport(ctx context.Context, args []string) int {
 	return 0
 }
 
+func (r *runner) cmdList(ctx context.Context, args []string) int {
+	if len(args) > 1 {
+		return r.fail("usage: %s ls [prefix]", r.me)
+	}
+
+	prefix := ""
+	if len(args) == 1 {
+		prefix = args[0]
+	}
+
+	resp, err := r.api.List(ctx, protocol.ListRequest{Prefix: prefix})
+	if err != nil {
+		return r.failAPI(err)
+	}
+
+	for _, ns := range resp.Namespaces {
+		fmt.Fprintln(r.out, ns)
+	}
+	return 0
+}
+
 func (r *runner) formatNapPrompt(p *protocol.NapPrompt) string {
 	var bodyLines []string
 	if len(p.Entries) > 0 {
@@ -601,9 +623,10 @@ func usageText(me string) string {
   %s forget <lo>-<hi> drop a bad summary; nap rebuilds it.
   %s config [NAME=N]  show this namespace's sizes, or change one.
   %s import <file>    bulk-load dated memories (bootstrap only).
+  %s ls [prefix]      list namespaces under prefix (default /).
 
 Configure with ENGRAM_URL, ENGRAM_TOKEN (or ENGRAM_TOKEN_FILE), and ENGRAM_NAMESPACE.`,
-		me, me, me, me, me, me, me, me, me)
+		me, me, me, me, me, me, me, me, me, me)
 }
 
 func renderPromptTemplate(me, ns string, maxBytes int) string {
