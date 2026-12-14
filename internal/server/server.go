@@ -115,6 +115,32 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: healthStatusOK})
 }
 
+func (s *Server) preparePost(w http.ResponseWriter, r *http.Request, limit int64, dst any) ([]string, bool) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, protocol.ErrBadRequest, "Method not allowed.")
+		return nil, false
+	}
+
+	token, ok := bearerToken(r)
+	prefixes, valid := s.auth.PrefixesFor(token)
+	if !ok || !valid {
+		writeErr(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "Unauthorized.")
+		return nil, false
+	}
+
+	if !hasJSONContentType(r) {
+		writeErr(w, http.StatusUnsupportedMediaType, protocol.ErrBadRequest, "Content-Type must be application/json.")
+		return nil, false
+	}
+
+	if err := decodeJSON(w, r, limit, dst); err != nil {
+		handleDecodeErr(w, err)
+		return nil, false
+	}
+
+	return prefixes, true
+}
+
 func makeRPC[Req any, Resp any](
 	s *Server,
 	limit int64,
@@ -122,25 +148,9 @@ func makeRPC[Req any, Resp any](
 	fn func(context.Context, Req) (Resp, error),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			writeErr(w, http.StatusMethodNotAllowed, protocol.ErrBadRequest, "Method not allowed.")
-			return
-		}
-
-		token, ok := bearerToken(r)
-		if !ok || s.auth.Authorize(token, "/") == core.AuthUnauthorized {
-			writeErr(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "Unauthorized.")
-			return
-		}
-
-		if !hasJSONContentType(r) {
-			writeErr(w, http.StatusUnsupportedMediaType, protocol.ErrBadRequest, "Content-Type must be application/json.")
-			return
-		}
-
 		var req Req
-		if err := decodeJSON(w, r, limit, &req); err != nil {
-			handleDecodeErr(w, err)
+		prefixes, ok := s.preparePost(w, r, limit, &req)
+		if !ok {
 			return
 		}
 
@@ -150,7 +160,7 @@ func makeRPC[Req any, Resp any](
 			return
 		}
 
-		if s.auth.Authorize(token, ns) != core.AuthAllowed {
+		if !core.AllowsNamespace(prefixes, ns) {
 			writeErr(w, http.StatusForbidden, protocol.ErrForbidden, "Token cannot access namespace %s.", ns)
 			return
 		}
