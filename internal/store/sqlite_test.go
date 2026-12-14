@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -193,5 +194,102 @@ func TestSQLiteListNamespaces(t *testing.T) {
 	under, err := st.ListNamespaces(ctx, "/my_team")
 	if err != nil || fmt.Sprint(under) != "[/my_team/bot]" {
 		t.Fatalf("ListNamespaces(/my_team) = (%v, %v)", under, err)
+	}
+}
+
+func TestSQLiteDeleteNamespace(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "delete.db")
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+
+	for _, ns := range []string{"/work", "/work/bot", "/worker"} {
+		if _, err := st.InitNamespace(ctx, ns); err != nil {
+			t.Fatalf("InitNamespace(%s) failed: %v", ns, err)
+		}
+	}
+
+	if _, _, err := st.AppendMemories(ctx, "/work", []protocol.ImportItem{
+		{Date: "2026-01-01", Text: "work zero"},
+		{Date: "2026-01-02", Text: "work one"},
+	}, core.DateCheckMonotonic); err != nil {
+		t.Fatalf("AppendMemories(/work) failed: %v", err)
+	}
+
+	if status, err := st.PutSummary(ctx, "/work", core.Block{Lo: 0, Hi: 2}, "work summary"); err != nil || status != core.PutSaved {
+		t.Fatalf("PutSummary(/work) = (%v, %v)", status, err)
+	}
+
+	wake16 := 16
+	if _, err := st.UpdateConfig(ctx, "/work", map[string]*int{protocol.KnobWakeLines: &wake16}); err != nil {
+		t.Fatalf("UpdateConfig(/work) failed: %v", err)
+	}
+
+	for _, ns := range []string{"/work/bot", "/worker"} {
+		if _, _, err := st.AppendMemories(ctx, ns, []protocol.ImportItem{
+			{Date: "2026-01-01", Text: ns + " zero"},
+		}, core.DateCheckMonotonic); err != nil {
+			t.Fatalf("AppendMemories(%s) failed: %v", ns, err)
+		}
+	}
+
+	if err := st.DeleteNamespace(ctx, "/work"); err != nil {
+		t.Fatalf("DeleteNamespace(/work) failed: %v", err)
+	}
+
+	// A second delete on a missing namespace returns ErrNotFound with no init hint.
+	err = st.DeleteNamespace(ctx, "/work")
+	var domErr *core.Error
+	if !errors.As(err, &domErr) || domErr.Kind != core.ErrNotFound || domErr.Hint != protocol.HintNone {
+		t.Fatalf("second DeleteNamespace(/work) = %v, want ErrNotFound with no hint", err)
+	}
+
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen failed: %v", err)
+	}
+	defer st2.Close()
+
+	// Child and sibling namespaces stay intact after exact deletion.
+	remaining, err := st2.ListNamespaces(ctx, "/")
+	if err != nil || fmt.Sprint(remaining) != "[/work/bot /worker]" {
+		t.Fatalf("ListNamespaces(/) = (%v, %v)", remaining, err)
+	}
+
+	for _, ns := range []string{"/work/bot", "/worker"} {
+		err = st2.ReadTx(ctx, ns, func(v core.ReadView) error {
+			n, err := v.LogLen()
+			if err != nil || !v.Exists() || n != 1 {
+				t.Fatalf("ReadTx(%s) = (exists=%v, len=%d, err=%v)", ns, v.Exists(), n, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ReadTx(%s) failed: %v", ns, err)
+		}
+	}
+
+	// Init on the deleted namespace creates an empty namespace with default configuration.
+	reinit, err := st2.InitNamespace(ctx, "/work")
+	if err != nil || !reinit.Created || reinit.MemoryCount != 0 || reinit.Config.WakeLines != core.DefaultWakeLines {
+		t.Fatalf("re-init /work = (%+v, %v)", reinit, err)
+	}
+
+	err = st2.ReadTx(ctx, "/work", func(v core.ReadView) error {
+		counts, err := v.TreeCounts()
+		if err != nil || len(counts) != 0 {
+			t.Fatalf("re-init /work tree counts = (%v, %v)", counts, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ReadTx(/work) failed: %v", err)
 	}
 }

@@ -182,6 +182,34 @@ func (s *SQLiteStore) ListNamespaces(ctx context.Context, prefix string) ([]stri
 	return out, err
 }
 
+// DeleteNamespace removes ns and all of its memories, summaries, and configuration atomically.
+func (s *SQLiteStore) DeleteNamespace(ctx context.Context, ns string) error {
+	return s.withTx(ctx, nil, func(tx *sql.Tx) error {
+		exists, err := queryNSExists(ctx, tx, ns)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return core.NewError(core.ErrNotFound, "No namespace at %s.", ns)
+		}
+
+		// Clear child tables before namespaces because their foreign keys do not cascade.
+		childDeletes := []string{
+			"DELETE FROM memories WHERE namespace = ?",
+			"DELETE FROM tree_nodes WHERE namespace = ?",
+			"DELETE FROM namespace_config WHERE namespace = ?",
+		}
+		for _, stmt := range childDeletes {
+			if _, err := tx.ExecContext(ctx, stmt, ns); err != nil {
+				return err
+			}
+		}
+
+		_, err = tx.ExecContext(ctx, "DELETE FROM namespaces WHERE path = ?", ns)
+		return err
+	})
+}
+
 // ReadTx runs fn against a consistent read-only snapshot of namespace ns.
 func (s *SQLiteStore) ReadTx(ctx context.Context, ns string, fn func(core.ReadView) error) error {
 	return s.withTx(ctx, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
