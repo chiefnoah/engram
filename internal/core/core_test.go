@@ -228,6 +228,22 @@ work_tok:/extra
 	if _, err := NewAuthorizer(nil); err == nil {
 		t.Fatal("NewAuthorizer(nil) must fail closed")
 	}
+
+	prefixes, ok := auth.PrefixesFor("work_tok")
+	if !ok || len(prefixes) != 3 {
+		t.Fatalf("PrefixesFor(work_tok) = (%v, %v)", prefixes, ok)
+	}
+	prefixes[0] = "/"
+	if auth.Authorize("work_tok", "/personal") != AuthForbidden {
+		t.Fatal("mutating PrefixesFor result modified Authorizer state")
+	}
+	prefixes, _ = auth.PrefixesFor("work_tok")
+	if !CanListPrefix(prefixes, "/") || !CanListPrefix(prefixes, "/work/bot1") || !CanListPrefix([]string{"/work/bot1"}, "/work") {
+		t.Fatal("expected overlapping prefix allowed")
+	}
+	if CanListPrefix(prefixes, "/worker") || CanListPrefix(prefixes, "/personal") {
+		t.Fatal("non-overlapping prefix allowed")
+	}
 }
 
 func TestEntryAndDateValidation(t *testing.T) {

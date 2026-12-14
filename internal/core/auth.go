@@ -171,10 +171,9 @@ func parseOneTokenRule(entry string, lineNum int) (TokenRule, error) {
 	return TokenRule{secret: secret, prefixes: prefixes}, nil
 }
 
-// Authorize checks token in constant time across all rules and verifies namespace access.
-func (a *Authorizer) Authorize(token, namespace string) AuthStatus {
+func (a *Authorizer) lookupRule(token string) int {
 	if token == "" {
-		return AuthUnauthorized
+		return -1
 	}
 
 	tokenBytes := []byte(token)
@@ -187,15 +186,49 @@ func (a *Authorizer) Authorize(token, namespace string) AuthStatus {
 		}
 	}
 
-	if matchedIdx < 0 {
+	return matchedIdx
+}
+
+// PrefixesFor returns a copy of allowed namespace prefixes for token in constant time.
+func (a *Authorizer) PrefixesFor(token string) ([]string, bool) {
+	idx := a.lookupRule(token)
+	if idx < 0 {
+		return nil, false
+	}
+
+	return append([]string(nil), a.rules[idx].prefixes...), true
+}
+
+// Authorize checks token in constant time across all rules and verifies namespace access.
+func (a *Authorizer) Authorize(token, namespace string) AuthStatus {
+	idx := a.lookupRule(token)
+	if idx < 0 {
 		return AuthUnauthorized
 	}
 
-	for _, prefix := range a.rules[matchedIdx].prefixes {
-		if MatchPrefix(namespace, prefix) {
-			return AuthAllowed
-		}
+	if AllowsNamespace(a.rules[idx].prefixes, namespace) {
+		return AuthAllowed
 	}
 
 	return AuthForbidden
+}
+
+// AllowsNamespace reports whether any allowed prefix permits namespace ns.
+func AllowsNamespace(allowed []string, ns string) bool {
+	for _, prefix := range allowed {
+		if MatchPrefix(ns, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// CanListPrefix reports whether any allowed prefix overlaps target prefix.
+func CanListPrefix(allowed []string, prefix string) bool {
+	for _, p := range allowed {
+		if MatchPrefix(prefix, p) || MatchPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
