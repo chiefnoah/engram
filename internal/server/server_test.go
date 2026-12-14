@@ -408,6 +408,10 @@ func TestSyntheticLifeAndDohertyLatency(t *testing.T) {
 		_, err := api.List(ctx, protocol.ListRequest{})
 		return err
 	})
+	assertUnderDoherty(t, "rm", func() error {
+		_, err := api.Delete(ctx, protocol.DeleteRequest{Namespace: ns})
+		return err
+	})
 }
 
 func TestListNamespacesAuthAndScoping(t *testing.T) {
@@ -477,6 +481,107 @@ func TestListNamespacesAuthAndScoping(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 			t.Fatalf("expected 400 for ls %q, got %v", bad, err)
 		}
+	}
+}
+
+func TestDeleteNamespaceAuthAndScoping(t *testing.T) {
+	ts, _ := newTestServer(t, "admin-tok\nwork-tok:/work\n", serverPlainHTTP)
+	ctx := context.Background()
+
+	admin := newClient(t, ts, "admin-tok")
+	for _, ns := range []string{"/personal/main", "/work", "/work/bot", "/worker"} {
+		if _, err := admin.Init(ctx, protocol.InitRequest{Namespace: ns}); err != nil {
+			t.Fatalf("init %s: %v", ns, err)
+		}
+	}
+
+	if _, err := admin.Note(ctx, protocol.NoteRequest{Namespace: "/work", Text: "work memory"}); err != nil {
+		t.Fatalf("note /work: %v", err)
+	}
+	if _, err := admin.Note(ctx, protocol.NoteRequest{Namespace: "/work/bot", Text: "bot memory"}); err != nil {
+		t.Fatalf("note /work/bot: %v", err)
+	}
+
+	// Unauthenticated /v1/rm with malformed JSON returns 401 before body decode.
+	unauthReq, err := http.NewRequest(http.MethodPost, ts.URL+protocol.PathDelete, bytes.NewBufferString("{bad"))
+	if err != nil {
+		t.Fatalf("new unauth rm request: %v", err)
+	}
+	unauthResp, err := ts.Client().Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth rm request failed: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth rm status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Unknown JSON field returns 400 Bad Request.
+	badReq, err := http.NewRequest(
+		http.MethodPost,
+		ts.URL+protocol.PathDelete,
+		bytes.NewBufferString(`{"namespace":"/work","extra":true}`),
+	)
+	if err != nil {
+		t.Fatalf("new unknown field rm request: %v", err)
+	}
+	badReq.Header.Set(protocol.HeaderAuthorization, protocol.BearerPrefix+"admin-tok")
+	badReq.Header.Set(protocol.HeaderContentType, protocol.ContentTypeJSON)
+	badResp, err := ts.Client().Do(badReq)
+	if err != nil {
+		t.Fatalf("unknown field rm request failed: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown field rm status = %d, want 400", badResp.StatusCode)
+	}
+
+	// Invalid namespaces return 400 Bad Request.
+	for _, bad := range []string{"", "/", "no-slash", "/work/", "/a/../b"} {
+		_, err := admin.Delete(ctx, protocol.DeleteRequest{Namespace: bad})
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for rm %q, got %v", bad, err)
+		}
+	}
+
+	// Out-of-scope namespaces return 403 whether they exist or not.
+	work := newClient(t, ts, "work-tok")
+	for _, denied := range []string{"/personal/main", "/worker", "/worker/missing"} {
+		_, err := work.Delete(ctx, protocol.DeleteRequest{Namespace: denied})
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for rm %s, got %v", denied, err)
+		}
+	}
+
+	// Exact delete removes /work and leaves /work/bot and /worker intact.
+	delResp, err := work.Delete(ctx, protocol.DeleteRequest{Namespace: "/work"})
+	if err != nil || delResp.Namespace != "/work" {
+		t.Fatalf("work rm /work = (%+v, %v)", delResp, err)
+	}
+
+	all, err := admin.List(ctx, protocol.ListRequest{})
+	if err != nil || fmt.Sprint(all.Namespaces) != "[/personal/main /work/bot /worker]" {
+		t.Fatalf("namespaces after rm /work = (%+v, %v)", all, err)
+	}
+
+	botWake, err := work.Wake(ctx, protocol.WakeRequest{Namespace: "/work/bot"})
+	if err != nil || len(botWake.Lines) != 1 {
+		t.Fatalf("wake /work/bot after rm /work = (%+v, %v)", botWake, err)
+	}
+
+	// Missing namespace inside scope returns 404 with no init hint.
+	_, err = work.Delete(ctx, protocol.DeleteRequest{Namespace: "/work"})
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound || apiErr.Hint != protocol.HintNone {
+		t.Fatalf("expected 404 with no hint for missing /work, got %v", err)
+	}
+
+	// Init after delete creates a clean empty namespace.
+	reinit, err := work.Init(ctx, protocol.InitRequest{Namespace: "/work"})
+	if err != nil || !reinit.Created || reinit.MemoryCount != 0 {
+		t.Fatalf("re-init /work = (%+v, %v)", reinit, err)
 	}
 }
 

@@ -105,6 +105,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc(protocol.PathConfig, makeRPC(s, s.maxBodyBytes, func(req protocol.ConfigRequest) string { return req.Namespace }, s.svc.Config))
 	s.mux.HandleFunc(protocol.PathImport, makeRPC(s, s.maxImportBytes, func(req protocol.ImportRequest) string { return req.Namespace }, s.svc.Import))
 	s.mux.HandleFunc(protocol.PathList, s.handleList)
+	s.mux.HandleFunc(protocol.PathDelete, makeRPC(s, s.maxBodyBytes, func(req protocol.DeleteRequest) string { return req.Namespace }, s.svc.Delete))
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

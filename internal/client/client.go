@@ -133,6 +133,10 @@ func (c *Client) List(ctx context.Context, req protocol.ListRequest) (protocol.L
 	return call[protocol.ListResponse](ctx, c, protocol.PathList, req)
 }
 
+func (c *Client) Delete(ctx context.Context, req protocol.DeleteRequest) (protocol.DeleteResponse, error) {
+	return call[protocol.DeleteResponse](ctx, c, protocol.PathDelete, req)
+}
+
 func call[Resp any](ctx context.Context, c *Client, path string, reqBody any) (Resp, error) {
 	var out Resp
 
