@@ -164,3 +164,34 @@ func TestSQLiteConcurrentAppends(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiteListNamespaces(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "list.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer st.Close()
+
+	for _, ns := range []string{"/work/b", "/work", "/worker", "/work/a", "/my_team/bot", "/myXteam/bot"} {
+		if _, err := st.InitNamespace(ctx, ns); err != nil {
+			t.Fatalf("InitNamespace(%s) failed: %v", ns, err)
+		}
+	}
+
+	all, err := st.ListNamespaces(ctx, "/")
+	if err != nil || len(all) != 6 {
+		t.Fatalf("ListNamespaces(/) = (%v, %v)", all, err)
+	}
+
+	work, err := st.ListNamespaces(ctx, "/work")
+	if err != nil || fmt.Sprint(work) != "[/work /work/a /work/b]" {
+		t.Fatalf("ListNamespaces(/work) = (%v, %v)", work, err)
+	}
+
+	// Underscore must match literally, never as an SQL LIKE wildcard.
+	under, err := st.ListNamespaces(ctx, "/my_team")
+	if err != nil || fmt.Sprint(under) != "[/my_team/bot]" {
+		t.Fatalf("ListNamespaces(/my_team) = (%v, %v)", under, err)
+	}
+}

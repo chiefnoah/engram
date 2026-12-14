@@ -143,6 +143,45 @@ func (s *SQLiteStore) InitNamespace(ctx context.Context, ns string) (core.InitRe
 	return out, err
 }
 
+// ListNamespaces returns sorted namespace paths under prefix.
+func (s *SQLiteStore) ListNamespaces(ctx context.Context, prefix string) ([]string, error) {
+	var out []string
+	err := s.withTx(ctx, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
+		var (
+			rows *sql.Rows
+			err  error
+		)
+
+		if prefix == "/" {
+			rows, err = tx.QueryContext(ctx, "SELECT path FROM namespaces ORDER BY path ASC")
+		} else {
+			// ASCII '0' (0x30) follows '/' (0x2F) directly for an exact B-tree range scan.
+			rows, err = tx.QueryContext(
+				ctx,
+				"SELECT path FROM namespaces WHERE path = ? OR (path >= ? AND path < ?) ORDER BY path ASC",
+				prefix,
+				prefix+"/",
+				prefix+"0",
+			)
+		}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			var path string
+			if err := rows.Scan(&path); err != nil {
+				return err
+			}
+			out = append(out, path)
+		}
+		return rows.Err()
+	})
+
+	return out, err
+}
+
 // ReadTx runs fn against a consistent read-only snapshot of namespace ns.
 func (s *SQLiteStore) ReadTx(ctx context.Context, ns string, fn func(core.ReadView) error) error {
 	return s.withTx(ctx, &sql.TxOptions{ReadOnly: true}, func(tx *sql.Tx) error {
