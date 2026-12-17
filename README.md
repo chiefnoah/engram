@@ -88,6 +88,7 @@ work-secret-token:/work,/shared/docs
 `engramd` fails closed if no token rules exist.
 Set both `--tls-cert` and `--tls-key` for direct HTTPS, or terminate TLS at an edge proxy in front of `127.0.0.1:8420`.
 `GET /healthz` returns `200 OK` without authentication for proxy health checks.
+Read [DEPLOY.md](DEPLOY.md) for deployment instructions.
 
 ## Nix Packages and Modules
 
