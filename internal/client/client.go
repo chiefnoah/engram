@@ -48,6 +48,8 @@ type APIError struct {
 }
 
 // Error returns the human-readable API error message.
+//
+//noalloc:root
 func (e *APIError) Error() string {
 	return e.Message
 }

@@ -3,10 +3,24 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    ngp-nur = {
+      url = "github:chiefnoah/ngp-nur";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.pre-commit-hooks.follows = "git-hooks";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      git-hooks,
+      ngp-nur,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -15,12 +29,7 @@
         "aarch64-darwin"
       ];
 
-      forAllSystems =
-        f:
-        nixpkgs.lib.genAttrs systems (
-          system:
-          f (import nixpkgs { inherit system; })
-        );
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
 
       vendorHash = "sha256-h49chNxOMzKUKN26Hf51eZjtfu7zIY0PRhI5w8XhDrQ=";
 
@@ -66,14 +75,22 @@
         };
       });
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = [
-            pkgs.go
-            pkgs.sqlite
-          ];
-        };
-      });
+      devShells = forAllSystems (
+        pkgs:
+        let
+          preCommit = self.checks.${pkgs.stdenv.hostPlatform.system}.pre-commit-check;
+        in
+        {
+          default = pkgs.mkShell {
+            inherit (preCommit) shellHook;
+            packages = [
+              pkgs.go
+              pkgs.sqlite
+            ]
+            ++ preCommit.enabledPackages;
+          };
+        }
+      );
 
       nixosModules = {
         server = import ./nix/nixos-server.nix serverPkg;
@@ -94,7 +111,7 @@
       checks = forAllSystems (
         pkgs:
         let
-          lib = nixpkgs.lib;
+          inherit (nixpkgs) lib;
 
           hmEval = lib.evalModules {
             specialArgs = { inherit pkgs; };
@@ -184,6 +201,30 @@
           engram = self.packages.${pkgs.stdenv.hostPlatform.system}.engram;
           engramd = self.packages.${pkgs.stdenv.hostPlatform.system}.engramd;
           home-manager-module = hmCheck;
+          pre-commit-check = git-hooks.lib.${pkgs.stdenv.hostPlatform.system}.run {
+            src = ./.;
+            imports = [ ngp-nur.lib.gitHooksModules.noalloc ];
+            hooks = {
+              deadnix.enable = true;
+              gofmt.enable = true;
+              nixfmt.enable = true;
+              statix.enable = true;
+              noalloc = {
+                enable = true;
+                settings = {
+                  goPackage = pkgs.go;
+                  packages = [
+                    "./cmd/engram"
+                    "./internal/cli"
+                    "./internal/client"
+                    "./internal/core"
+                    "./internal/protocol"
+                    "./internal/server"
+                  ];
+                };
+              };
+            };
+          };
         }
         // nixosChecks
       );

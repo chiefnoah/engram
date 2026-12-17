@@ -62,10 +62,16 @@ func ValidatePrefix(raw string) (string, error) {
 }
 
 // MatchPrefix reports whether namespace ns falls under prefix on a segment boundary.
+//
+//noalloc:root
 func MatchPrefix(ns, prefix string) bool {
-	return prefix == "/" || ns == prefix || strings.HasPrefix(ns, prefix+"/")
+	if prefix == "/" || ns == prefix {
+		return true
+	}
+	return len(ns) > len(prefix) && ns[len(prefix)] == '/' && strings.HasPrefix(ns, prefix)
 }
 
+//noalloc:root
 func isValidSegment(seg string) bool {
 	if seg == "" || seg == "." || seg == ".." {
 		return false
@@ -214,6 +220,8 @@ func (a *Authorizer) Authorize(token, namespace string) AuthStatus {
 }
 
 // AllowsNamespace reports whether any allowed prefix permits namespace ns.
+//
+//noalloc:root
 func AllowsNamespace(allowed []string, ns string) bool {
 	for _, prefix := range allowed {
 		if MatchPrefix(ns, prefix) {
@@ -224,6 +232,8 @@ func AllowsNamespace(allowed []string, ns string) bool {
 }
 
 // CanListPrefix reports whether any allowed prefix overlaps target prefix.
+//
+//noalloc:root
 func CanListPrefix(allowed []string, prefix string) bool {
 	for _, p := range allowed {
 		if MatchPrefix(prefix, p) || MatchPrefix(p, prefix) {

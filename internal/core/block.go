@@ -15,6 +15,8 @@ type Block struct {
 }
 
 // Size returns the raw memory count covered by the block.
+//
+//noalloc:root
 func (b Block) Size() int {
 	return b.Hi - b.Lo
 }
@@ -151,6 +153,8 @@ func Pending(levelCounts map[int]int, total, limit int) []Block {
 }
 
 // PendingCount returns how many blocks Pending yields at snapshot total.
+//
+//noalloc:root
 func PendingCount(levelCounts map[int]int, total int) int {
 	n := 0
 	for size := 2; size <= total; size *= 2 {

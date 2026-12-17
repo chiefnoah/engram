@@ -13,27 +13,26 @@ let
 
   isSecretPath = p: lib.hasPrefix "/" p && !(lib.hasPrefix "/nix/store/" p);
 
-  execArgs =
-    [
-      "${cfg.package}/bin/engramd"
-      "--listen"
-      cfg.listenAddress
-      "--db"
-      cfg.dbPath
-      "--max-import-bytes"
-      (toString cfg.maxImportBytes)
-    ]
-    ++ lib.optionals (cfg.tokensFile != null) [
-      "--tokens-file"
-      "%d/tokens"
-    ]
-    ++ lib.optionals (cfg.tls.certFile != null) [
-      "--tls-cert"
-      "%d/tls-cert"
-      "--tls-key"
-      "%d/tls-key"
-    ]
-    ++ cfg.extraArgs;
+  execArgs = [
+    "${cfg.package}/bin/engramd"
+    "--listen"
+    cfg.listenAddress
+    "--db"
+    cfg.dbPath
+    "--max-import-bytes"
+    (toString cfg.maxImportBytes)
+  ]
+  ++ lib.optionals (cfg.tokensFile != null) [
+    "--tokens-file"
+    "%d/tokens"
+  ]
+  ++ lib.optionals (cfg.tls.certFile != null) [
+    "--tls-cert"
+    "%d/tls-cert"
+    "--tls-key"
+    "%d/tls-key"
+  ]
+  ++ cfg.extraArgs;
 in
 {
   options.services.engram = {

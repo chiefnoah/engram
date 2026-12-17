@@ -260,6 +260,8 @@ type DeleteResponse struct {
 }
 
 // IsValidKnob reports whether name is a supported namespace knob.
+//
+//noalloc:root
 func IsValidKnob(name string) bool {
 	switch name {
 	case KnobWakeLines, KnobEntryChars, KnobPartChars, KnobPartLines:

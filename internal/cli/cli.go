@@ -197,6 +197,7 @@ func isTruthy(v string) bool {
 	}
 }
 
+//noalloc:root
 func orDefault[T comparable](v, fallback T) T {
 	var zero T
 	if v == zero {
